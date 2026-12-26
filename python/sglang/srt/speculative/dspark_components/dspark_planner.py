@@ -70,6 +70,48 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # With a draft KV ring, the window's draft pool rows: the draft block and the
     # target-hidden KV writes go there instead of to the plan's ids.
     draft_ring_locs: Optional[torch.Tensor] = None
+    # Columns of the iteration's window the target verify writes/reads. None
+    # means the whole window (verify-all); a narrowed verify window
+    # (--speculative-dspark-verify-tokens) keeps the draft's wider window and
+    # names only its first N + 1 columns.
+    iteration_cols: Optional[slice] = None
+
+    def narrowed_to(self, width: int) -> "VerifyWindow":
+        """The target-verify view of this window: the first ``width`` columns.
+
+        The draft block may write a wider window than target verify scores
+        (gamma query rows vs N + 1 verify rows). Everything the verify touches
+        -- positions, cache ids, the iteration's write columns and the draft
+        ring rows -- is the same first ``width`` columns the draft proposed, so
+        the two forwards stay aligned. ``width`` equal to the window width
+        returns ``self`` unchanged (the verify-all path is byte-for-byte
+        identical).
+        """
+        full = int(self.verify_cache_loc_2d.shape[1])
+        width = int(width)
+        if width == full:
+            return self
+        if width > full:
+            raise ValueError(
+                f"DSpark verify window width {width} exceeds the allocated "
+                f"window {full}; the draft block must cover every verify row."
+            )
+        loc_2d = self.verify_cache_loc_2d[:, :width].contiguous()
+        ring_locs = self.draft_ring_locs
+        if ring_locs is not None:
+            ring_locs = (
+                ring_locs.view(int(loc_2d.shape[0]), -1)[:, :width]
+                .reshape(-1)
+                .contiguous()
+            )
+        return msgspec.structs.replace(
+            self,
+            positions_2d=self.positions_2d[:, :width].contiguous(),
+            verify_cache_loc=loc_2d.reshape(-1),
+            verify_cache_loc_2d=loc_2d,
+            draft_ring_locs=ring_locs,
+            iteration_cols=slice(0, width),
+        )
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):

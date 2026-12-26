@@ -22,6 +22,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip, is_sm120_supported, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -212,9 +213,29 @@ class PagedIndexerMetadata:
     )
 
     def __post_init__(self):
+        # One compressed length per query row. Speculative verify flattens its
+        # next_n rows per request before it gets here, so a [reqs, next_n]
+        # layout would desync this class (plan_topk_v2 below is sized from
+        # shape[0]) from the per-row logits its consumers see.
+        assert self.compressed_seq_lens.dim() == 1, (
+            "compressed_seq_lens must hold one length per query row, got "
+            f"{tuple(self.compressed_seq_lens.shape)}"
+        )
         if (
-            is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+            is_hip()
+            or is_xpu()
+            or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
+            # SM86 C4 FP4 opt-in: the fallback scores without a DeepGEMM
+            # schedule, and building one asserts Unsupported architecture.
+            or (
+                envs.SGLANG_DSV4_SM86_FP4_INDEXER.get()
+                and not (get_platform().is_sm100 or get_platform().is_sm120)
+            )
         ) and not self.force_deep_gemm_metadata:
+            # The torch/aiter/tilelang indexers take no DeepGEMM schedule.
+            # Consumers must treat ``None`` as "no schedule" and never hand it
+            # to a DeepGEMM kernel (see ``row_chunks`` and the indexer call
+            # sites). The row-chunking plan below is likewise DeepGEMM-only.
             self.deep_gemm_metadata = None
         else:
             import deep_gemm
@@ -364,6 +385,8 @@ class PagedIndexerMetadata:
             )
             rows_per_chunk = self.rows_per_chunk
         else:
+            # One chunk for every row; its plan is None when the torch indexer
+            # runs (no DeepGEMM schedule exists for this forward).
             return [(slice(0, num_rows), self.deep_gemm_metadata)]
 
         chunks = [
@@ -379,9 +402,13 @@ class PagedIndexerMetadata:
         return chunks
 
     def copy_(self, other: PagedIndexerMetadata):
-        # A chunked schedule list has no in-place copy; rebind it instead.
-        chunked = isinstance(self.deep_gemm_metadata, list) or isinstance(
-            other.deep_gemm_metadata, list
+        # A chunked schedule list, or a schedule present on only one side (the
+        # torch indexer has none), has no in-place copy; rebind it instead.
+        chunked = (
+            isinstance(self.deep_gemm_metadata, list)
+            or isinstance(other.deep_gemm_metadata, list)
+            or (self.deep_gemm_metadata is None)
+            != (other.deep_gemm_metadata is None)
         )
         if is_hip() or chunked:
             copy_fields = ["page_table", "compressed_seq_lens"]

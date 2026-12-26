@@ -142,6 +142,32 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+# The tilelang mHC-pre split-K kernel is specialized to two hc_hidden_size
+# values (see kernels/ops/layernorm/mhc.py). V4.1-Flash uses hidden_size 5120
+# with hc_mult 4 -> 20480, outside that set, so the optimization must stay off
+# and the generic fallback is used. Without this gate the model dies in
+# _prewarm_mhc_kernels with NotImplementedError.
+_MHC_TILELANG_PRE_HIDDEN_SIZES = (16384, 28672)
+
+
+def _tilelang_mhc_pre_supported(hf_config: Any) -> bool:
+    """Whether the split-K mHC-pre kernel supports this model's hc_hidden_size."""
+    if hasattr(hf_config, "text_config"):
+        hf_config = hf_config.text_config
+    hidden_size = getattr(hf_config, "hidden_size", 0) or 0
+    hc_mult = getattr(hf_config, "hc_mult", 4) or 4
+    return hidden_size * hc_mult in _MHC_TILELANG_PRE_HIDDEN_SIZES
+
+
+def _is_pre_hopper_cuda() -> bool:
+    """True on a pre-Hopper CUDA GPU (SM8x), where DeepGEMM has no paged MQA
+    logits/metadata kernel (``Unsupported architecture`` at run time)."""
+    if not get_platform().is_cuda or get_platform().is_hip:
+        return False
+    major, _ = get_platform().device_capability
+    return major is not None and major < 9
+
+
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
@@ -329,7 +355,11 @@ def handle_model_specific_adjustments(server_args: Any):
         from sglang.srt.arg_groups.deepseek_v4_hook import (
             apply_deepseek_v4_defaults,
         )
+        from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+            resolve_legacy_engram_env,
+        )
 
+        resolve_legacy_engram_env(server_args)
         apply_deepseek_v4_defaults(server_args, model_arch)
 
     dsa_config = get_dsa_config(hf_config)
@@ -557,6 +587,19 @@ def handle_model_specific_adjustments(server_args: Any):
         validate_deepseek_v41_features(server_args)
         validate_deepseek_v4_cp(server_args)
 
+        if (
+            not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.is_set()
+            and not _tilelang_mhc_pre_supported(hf_config)
+        ):
+            envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set(False)
+            logger.warning(
+                "Disabling the tilelang mHC-pre kernel: hc_hidden_size=%d is "
+                "not one of %s; using the generic fallback.",
+                (getattr(hf_config, "hidden_size", 0) or 0)
+                * (getattr(hf_config, "hc_mult", 4) or 4),
+                _MHC_TILELANG_PRE_HIDDEN_SIZES,
+            )
+
         if get_platform().is_sm120:
             # FP8 wo_a stays opt-in on SM120: only recent DeepGEMM builds ship
             # the SM120 kernels, and deep_gemm_wrapper.configurer validates them.
@@ -569,6 +612,20 @@ def handle_model_specific_adjustments(server_args: Any):
             # fp8_paged_mqa_logits by setting them to 0.
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set_if_unset(True)
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.set_if_unset(True)
+        elif _is_pre_hopper_cuda():
+            # SM8x: DeepGEMM's paged-MQA metadata/logits API asserts
+            # "Unsupported architecture". The metadata call already happens
+            # while PagedIndexerMetadata is built (also for a speculative
+            # verify), so take the torch indexer. SM90+/SM100/SM120 are
+            # untouched: they keep their DeepGEMM/SM120 kernels.
+            if not envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.is_set():
+                envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.set(True)
+                logger.warning(
+                    "Pre-Hopper GPU SM%d%d: no DeepGEMM paged MQA logits/"
+                    "metadata kernel; using the torch indexer "
+                    "(SGLANG_FP8_PAGED_MQA_LOGITS_TORCH=1).",
+                    *get_platform().device_capability,
+                )
         elif get_platform().is_hip:
             _configure_rocm_fp8_wo_a_gemm(model_config, cfg.download_dir)
             envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.set_if_unset(False)

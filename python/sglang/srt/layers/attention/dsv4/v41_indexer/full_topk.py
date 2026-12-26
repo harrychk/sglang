@@ -156,6 +156,10 @@ class FullTopKIndexer:
     def _deep_gemm_decode(self, inputs: DecodeInputs) -> None:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
+        assert metadata.deep_gemm_metadata is not None, (
+            "the DeepGEMM indexer needs paged MQA schedule metadata; the torch "
+            "indexer (SGLANG_FP8_PAGED_MQA_LOGITS_TORCH) has none"
+        )
         if isinstance(metadata.deep_gemm_metadata, list):
             topk_plans = metadata.topk_metadata_chunks
             assert not metadata.use_topk_v2 or topk_plans is not None

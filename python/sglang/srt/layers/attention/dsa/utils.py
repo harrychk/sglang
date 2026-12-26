@@ -560,16 +560,19 @@ def _fp8_paged_mqa_logits_torch(
     clean_logits=False,
     indices=None,
 ):
-    from sglang.srt.layers.attention.dsv4.indexer import fp8_paged_mqa_logits_torch
+    from sglang.srt.layers.attention.dsv4.indexer import (
+        flatten_paged_mqa_logits_rows,
+        fp8_paged_mqa_logits_torch,
+    )
 
     assert indices is None, "torch paged MQA logits does not take an index tensor"
-    if context_lens.dim() == 2:
-        assert context_lens.shape[1] == 1, (
-            "SGLANG_FP8_PAGED_MQA_LOGITS_TORCH does not support next_n > 1 "
-            f"(got {context_lens.shape[1]}); disable speculative decoding."
-        )
-        context_lens = context_lens[:, 0]
-    batch_size = q_fp8.shape[0]
+    # Decode: one row per request. Speculative verify (next_n > 1): context_lens
+    # is [reqs, next_n] and the page table/weights may be per request; flatten to
+    # one row per query token before chunking so every slice stays aligned.
+    q_fp8, weights, context_lens, block_table = flatten_paged_mqa_logits_rows(
+        q_fp8, weights, context_lens, block_table
+    )
+    batch_size = context_lens.shape[0]
     block_size = kv_cache_fp8.shape[1]
     head_dim = q_fp8.shape[-1]
     padded_seq_len = block_table.shape[1] * block_size

@@ -110,10 +110,23 @@ def resolve_runtime_config(
     draft_hf_config: Any,
     speculative_num_draft_tokens: Optional[int],
     target_vocab_size: int,
+    gamma: Optional[int] = None,
+    verify_num_draft_tokens: Optional[int] = None,
 ) -> DSparkRuntimeConfig:
     """Resolve and validate the worker-facing DSpark runtime knobs (gamma,
-    verify window, mask token) from the draft checkpoint config, with
-    server_args.speculative_num_draft_tokens taking precedence for gamma."""
+    verify window, mask token) from the draft checkpoint config.
+
+    ``gamma`` is the draft block size: how many draft tokens the draft model
+    proposes per step, the number of draft query rows, and the markov-chain
+    length. ``verify_num_draft_tokens`` is the *target verify window*: how many
+    of those drafts (plus the anchor row) target verify actually scores. They
+    are equal in the default verify-all mode (``verify = gamma + 1``); a
+    ``--speculative-dspark-verify-tokens N`` run narrows only the verify window
+    (``verify = N + 1``) and keeps the draft block at gamma.
+
+    Precedence for gamma: explicit ``gamma`` override, then
+    ``speculative_num_draft_tokens`` (= gamma + 1 for the verify-all mode), then
+    the checkpoint block size."""
     draft_config = parse_dspark_draft_config(draft_hf_config=draft_hf_config)
     if not draft_config.require_markov():
         raise ValueError(
@@ -121,8 +134,20 @@ def resolve_runtime_config(
             f"markov_rank={draft_config.markov_rank}."
         )
 
-    if speculative_num_draft_tokens is None:
-        gamma = int(draft_config.resolve_gamma(default=None) or 0)
+    config_gamma = draft_config.resolve_gamma(default=None)
+    if gamma is not None:
+        gamma = int(gamma)
+        if gamma < 1:
+            raise ValueError(f"DSpark gamma must be >= 1, got {gamma}.")
+        if config_gamma is not None and int(config_gamma) != gamma:
+            logger.warning(
+                "DSpark gamma mismatch: using gamma=%s (explicit draft block "
+                "size) but draft config block_size=%s.",
+                gamma,
+                config_gamma,
+            )
+    elif speculative_num_draft_tokens is None:
+        gamma = int(config_gamma or 0)
         if gamma < 1:
             raise ValueError(
                 "DSpark could not resolve gamma from the draft config and "
@@ -130,7 +155,6 @@ def resolve_runtime_config(
             )
     else:
         gamma = dspark_gamma_from_num_draft_tokens(int(speculative_num_draft_tokens))
-        config_gamma = draft_config.resolve_gamma(default=None)
         if config_gamma is not None and int(config_gamma) != gamma:
             logger.warning(
                 "DSpark gamma mismatch: using gamma=%s (from "
@@ -138,6 +162,17 @@ def resolve_runtime_config(
                 gamma,
                 speculative_num_draft_tokens,
                 config_gamma,
+            )
+
+    if verify_num_draft_tokens is None:
+        verify_num_draft_tokens = gamma + 1
+    else:
+        verify_num_draft_tokens = int(verify_num_draft_tokens)
+        if not 2 <= verify_num_draft_tokens <= gamma + 1:
+            raise ValueError(
+                "DSpark verify_num_draft_tokens must satisfy "
+                f"2 <= verify <= gamma + 1 (gamma={gamma}), got "
+                f"{verify_num_draft_tokens}."
             )
 
     if draft_config.mask_token_id is None:
@@ -153,7 +188,7 @@ def resolve_runtime_config(
 
     return DSparkRuntimeConfig(
         gamma=gamma,
-        verify_num_draft_tokens=gamma + 1,
+        verify_num_draft_tokens=verify_num_draft_tokens,
         mask_token_id=mask_token_id,
     )
 

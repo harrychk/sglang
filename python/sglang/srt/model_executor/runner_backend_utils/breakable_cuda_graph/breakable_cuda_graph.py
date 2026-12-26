@@ -226,7 +226,13 @@ def _weak_ref_if_tensor(x):
 
         return weak_ref_tensors(x)
     if isinstance(x, tuple):
-        return tuple(_weak_ref_if_tensor(e) for e in x)
+        vals = tuple(_weak_ref_if_tensor(e) for e in x)
+        # Preserve NamedTuple types (e.g. StandardDispatchOutput): the eager
+        # break body reads attributes (hidden_states/topk_output), so turning
+        # it into a plain tuple would break replay.
+        if hasattr(x, "_make"):
+            return type(x)._make(vals)
+        return vals
     if isinstance(x, list):
         return [_weak_ref_if_tensor(e) for e in x]
     return x

@@ -856,6 +856,9 @@ def _recv_fd(sock):
     return int(src_rank), int(base_idx), int(fds[0])
 
 
+_fabric_export_fail_logged = False
+
+
 def export_shareable_handles(retained_handles, group: ProcessGroup, rank: int):
     """Export retained VMM handles, preferring FABRIC and falling back to POSIX fds.
 
@@ -867,26 +870,46 @@ def export_shareable_handles(retained_handles, group: ProcessGroup, rank: int):
     FABRIC = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
     POSIX_FD = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
 
+    # The transport allocated this memory with the best handle type the device
+    # supports (see get_device_allocation_handle_type). On SM86/consumer GPUs
+    # that is POSIX_FD: cuMemExportToShareableHandle(FABRIC) can only return
+    # CUDA_ERROR_INVALID_VALUE, so skip the expected failure and its log line.
+    try:
+        allocated_handle_type = get_device_allocation_handle_type(
+            torch.cuda.current_device()
+        )
+    except Exception:
+        allocated_handle_type = None
+    fabric_possible = (
+        allocated_handle_type is None or allocated_handle_type == FABRIC
+    )
+
     fabric_handles: List[bytes] = []
     fabric_error: Optional[Exception] = None
-    try:
-        for alloc_h in retained_handles:
-            fabric_h = check_drv(
-                drv.cuMemExportToShareableHandle(alloc_h, FABRIC, 0),
-                "cuMemExportToShareableHandle(FABRIC)",
-            )
-            fabric_handles.append(bytes(fabric_h.data))
-        fabric_ok = True
-    except Exception as e:
-        fabric_error = e
+    if fabric_possible:
+        try:
+            for alloc_h in retained_handles:
+                fabric_h = check_drv(
+                    drv.cuMemExportToShareableHandle(alloc_h, FABRIC, 0),
+                    "cuMemExportToShareableHandle(FABRIC)",
+                )
+                fabric_handles.append(bytes(fabric_h.data))
+            fabric_ok = True
+        except Exception as e:
+            fabric_error = e
+            fabric_ok = False
+            fabric_handles = []
+            global _fabric_export_fail_logged
+            if not _fabric_export_fail_logged:
+                _fabric_export_fail_logged = True
+                logger.info(
+                    "FABRIC handle export failed on rank %s; falling back to "
+                    "POSIX fd transport: %s (further occurrences suppressed)",
+                    rank,
+                    e,
+                )
+    else:
         fabric_ok = False
-        fabric_handles = []
-        logger.info(
-            "FABRIC handle export failed on rank %s; falling back to "
-            "POSIX fd transport: %s",
-            rank,
-            e,
-        )
 
     if all_ranks_ok(group, fabric_ok):
         return fabric_handles, [], True

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import copy
 import functools
 import logging
@@ -683,6 +684,20 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         DeepseekV4ForCausalLM.precompile_kernels_after_loading
     )
 
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # Draft attention uses the same env-gated FP8-activation contract; build
+        # its first-use BF16 weight caches outside the draft graph capture.
+        from sglang.srt.layers.quantization import dsv41_attn_fp8_act
+
+        dsv41_attn_fp8_act.prepare_model_weights(self)
+
+        # Env-gated (default off) m=1 fused GEMV: same pre-capture compile as the
+        # target model, so a `--skip-server-warmup` draft capture also records the
+        # fused kernel instead of falling back to cuBLAS.
+        from sglang.kernels.ops.gemm import dsv4_m1_gemv
+
+        dsv4_m1_gemv.precompile_for_model(self, tag="dspark-draft")
+
     @classmethod
     def shared_experts_fusion_disable_reason(
         cls,
@@ -853,6 +868,12 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
         kvs = self.project_commit_kv(main_hidden=main_hidden, pool=pool)
+        from sglang.srt.speculative.dspark_components import dspark_audit
+
+        if dspark_audit.enabled():
+            dspark_audit.dump_commit_loc(
+                swa_loc=swa_loc, positions=positions
+            )
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
     def project_commit_kv(
@@ -868,7 +889,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         projected = self._project_main_hidden(main_hidden, use_low_latency)
         wkv_linears = [stage.self_attn.wkv for stage in self.stages]
         main_x = self._commit_kv_input(projected, wkv_linears, use_low_latency)
-        return CommitKvProj.execute(
+        kvs = CommitKvProj.execute(
             main_x=main_x,
             wkv_linears=wkv_linears,
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
@@ -879,6 +900,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             ),
             use_low_latency=use_low_latency,
         )
+        from sglang.srt.speculative.dspark_components import dspark_audit
+
+        if dspark_audit.enabled() and int(main_hidden.shape[0]) <= 16:
+            commit_tensors = {}
+            # Low-latency / MXFP8 inputs can be a non-Tensor layout wrapper;
+            # only dump values that are safe for torch.save.
+            if isinstance(main_x, torch.Tensor):
+                commit_tensors["main_x"] = main_x
+            for i, kv in enumerate(kvs):
+                if isinstance(kv, torch.Tensor):
+                    commit_tensors[f"kv{i}"] = kv
+            dspark_audit.dump_commit_ctx(main_hidden=main_hidden, **commit_tensors)
+        return kvs
 
     def _project_main_hidden(
         self, main_hidden: torch.Tensor, use_low_latency: bool
@@ -1174,10 +1208,50 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             params_dict=params_dict, loaded_params=loaded_params
         )
         self.post_load_weights()
+        self._log_draft_expert_load_coverage()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
+
+    def _log_draft_expert_load_coverage(self) -> None:
+        """DSpark routed experts are owned by kt-kernel, not by this loader.
+
+        The checkpoint stores them as ``mtp.N.ffn.experts.*`` while the module
+        tree calls them ``stages.N.mlp.experts.*``; kt loads them through its
+        ``layer_key`` namespace. When the kt wrapper is missing the SGLang
+        loader skips every expert tensor and the MoE forward silently returns
+        zeros, so report the coverage explicitly instead of trusting the
+        warning stream.
+        """
+        for stage_id, stage in enumerate(getattr(self, "stages", [])):
+            experts = getattr(getattr(stage, "mlp", None), "experts", None)
+            quant_method = getattr(experts, "quant_method", None)
+            kt_config = getattr(quant_method, "kt_config", None)
+            layer_key = getattr(kt_config, "layer_key", None)
+            if layer_key is None:
+                logger.warning(
+                    "DSpark draft stage %d has no kt layer_key; checkpoint expert "
+                    "weights cannot be reached from the module tree.",
+                    stage_id,
+                )
+                continue
+            has_wrapper = getattr(quant_method, "wrapper", None) is not None
+            logger.info(
+                "DSpark draft stage %d routed experts: kt layer_key=%r wrapper=%s",
+                stage_id,
+                layer_key,
+                has_wrapper,
+            )
+            if not has_wrapper:
+                message = (
+                    "DSpark draft stage %d has a kt layer_key but no KTMoEWrapper: "
+                    "its routed experts were never loaded and the MoE forward "
+                    "returns zeros for them."
+                )
+                if os.environ.get("SGLANG_DSPARK_REQUIRE_DRAFT_EXPERTS") == "1":
+                    raise RuntimeError(message % stage_id)
+                logger.error(message, stage_id)
 
     def _assert_confidence_head_loaded(
         self, *, params_dict: dict, loaded_params: set

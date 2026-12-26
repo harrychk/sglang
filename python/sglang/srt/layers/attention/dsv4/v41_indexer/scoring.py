@@ -5,6 +5,7 @@ a selection back into pool slots."""
 from __future__ import annotations
 
 import itertools
+import logging
 from typing import TYPE_CHECKING, Generator, Iterator, List, Optional, Tuple
 
 import msgspec
@@ -41,6 +42,37 @@ if TYPE_CHECKING:
 # TODO: use a per-forward mqa_logits_budget_bytes() budget that also
 # leaves room for candidate block ids and block-selection scratch.
 _DEEP_GEMM_SCORE_BUDGET_BYTES = 2 << 30
+
+logger = logging.getLogger(__name__)
+_audit_logged = False
+
+
+def _audit_indexer_path(
+    *, ratio: int, table: torch.Tensor, paged: bool, lmax: int, heads: int
+) -> None:
+    """One-shot diagnostic for SGLANG_DSV4_INDEXER_AUDIT (default off)."""
+    global _audit_logged
+    if _audit_logged or not envs.SGLANG_DSV4_INDEXER_AUDIT.get():
+        return
+    _audit_logged = True
+    page_size = table.shape[1] // 68
+    logger.info(
+        "DSV4 V4.1 indexer audit: ratio=%d heads=%d lmax=%d k_slots=%d "
+        "k_page=%d k_bytes/token=%d k_dtype=%s k_fp4=%s logits=%s",
+        ratio,
+        heads,
+        lmax,
+        table.shape[0] * page_size,
+        page_size,
+        table.shape[1] // page_size,
+        table.dtype,
+        table.shape[1] == page_size * 68,
+        (
+            "fp4_index_logits_paged (triton)"
+            if paged
+            else "fp4_index_logits_decode (triton, packed-K + bf16 fake-quant Q)"
+        ),
+    )
 
 
 class DeepGEMMDecodeData(msgspec.Struct, frozen=True):
@@ -364,8 +396,11 @@ def sharded_dense_prefill_topk(
 # ---------- torch ----------
 
 
-# Arbitrary soft cap on one BF16 [rows, heads, lc] score chunk.
-_TORCH_SCORE_BUDGET_BYTES = 1 << 30
+# Cap on one bf16 [rows, heads, lc] score chunk; transients run ~3x this.
+# Lower it on memory-tight profiles to trade chunk count for OOM headroom.
+_TORCH_SCORE_BUDGET_BYTES = max(
+    1 << 20, envs.SGLANG_DSV41_TORCH_SCORE_BUDGET_MB.get() << 20
+)
 
 
 def _prefill_score_budget_bytes(default: int) -> int:
@@ -623,6 +658,9 @@ def decode_scores(
     q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
     weights = indexer.head_weights(inputs.x)
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
+    _audit_indexer_path(
+        ratio=ratio, table=table, paged=paged, lmax=lmax, heads=q.shape[1]
+    )
     if paged:
         # Keep projection shapes unchanged. The source and consumers score
         # the same local rows, so the candidate mask stays local.

@@ -283,6 +283,10 @@ class SparseTableBackend:
         data = get_deep_gemm_decode_data(inputs, self.token_to_kv_pool)
         metadata = inputs.paged_metadata
         seq_lens = metadata.compressed_seq_lens.reshape(-1)
+        assert metadata.deep_gemm_metadata is not None, (
+            "the DeepGEMM indexer needs paged MQA schedule metadata; the torch "
+            "indexer (SGLANG_FP8_PAGED_MQA_LOGITS_TORCH) has none"
+        )
         if isinstance(metadata.deep_gemm_metadata, list):
             return self._publish_decode_chunked(inputs, data, seq_lens)
         q, lens, table, indices = data.paged_logits_args(metadata)

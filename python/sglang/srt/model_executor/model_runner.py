@@ -1132,7 +1132,20 @@ class ModelRunner:
                     get_dspark_sample_from_anchor,
                 )
 
-                if not get_dspark_sample_from_anchor(self.model_config.hf_config):
+                sample_from_anchor = get_dspark_sample_from_anchor(
+                    self.model_config.hf_config
+                )
+                # The draft runs its own block gamma: gamma query rows when the
+                # block samples its anchor row, else gamma + 1. That width is a
+                # property of the draft block, not of the (possibly narrowed)
+                # target verify window -- --speculative-dspark-verify-tokens only
+                # narrows speculative_num_draft_tokens, so read gamma back from
+                # the resolved draft-block leaf.
+                draft_gamma = get_spec().speculative_dspark_block_size
+                if draft_gamma is not None:
+                    draft_gamma = int(draft_gamma)
+                    return draft_gamma if sample_from_anchor else draft_gamma + 1
+                if not sample_from_anchor:
                     if num_draft_tokens is None:
                         num_draft_tokens = get_spec().speculative_num_draft_tokens
                     return int(num_draft_tokens)

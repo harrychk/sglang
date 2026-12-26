@@ -101,6 +101,17 @@ class Spec(msgspec.Struct):
         Optional[int],
         "DSPARK only. Draft block size gamma (number of proposed draft tokens). The verify window is gamma + 1, so this sets --speculative-num-draft-tokens = gamma + 1. Omit to auto-infer gamma from the draft checkpoint block_size.",
     ] = None
+    speculative_dspark_verify_tokens: A[
+        Optional[int],
+        "DSPARK only. Optional verify-width override: verify only the first N draft "
+        "tokens of the gamma-token draft block (verify rows = N + 1: N drafts plus "
+        "one target row). The draft block, its query rows and the markov chain stay "
+        "at --speculative-dspark-block-size (gamma); only the target verify window "
+        "narrows, trading accept length for a cheaper step (e.g. gamma=5, N=2 "
+        "verifies 3 rows instead of 6). Requires 1 <= N <= gamma. Omit to verify "
+        "the whole block (gamma + 1 rows), which is byte-identical to the "
+        "verify-all behavior.",
+    ] = None
     speculative_dspark_sps_table_path: A[
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "

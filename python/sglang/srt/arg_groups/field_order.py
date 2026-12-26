@@ -633,5 +633,17 @@ POSITIONAL_FIELD_ORDER = (
     "hybrid_cache_checkpoint_policy",
     "max_mm_patch_tokens_per_request",
     "max_prefill_mm_patch_tokens",
+    "speculative_dspark_verify_tokens",
+    "kt_numa_nodes",
+    "kt_gpu_experts_ratio",
+    "kt_gpu_prefill_token_threshold",
+    "record_kt_gpu_expert_distribution",
+    "kt_cpu_expert_tp",
+    "kt_enable_dynamic_expert_update",
+    "kt_expert_placement_strategy",
+    "kt_lora_path",
+    "kt_expert_lora_path",
+    "kt_draft_method",
+    "kt_draft_weight_path",
 )
 # fmt: on

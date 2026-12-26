@@ -314,6 +314,30 @@ def get_mhc_ops() -> MhcOps:
 
 logger = logging.getLogger(__name__)
 
+
+def _try_side_effect(import_path: str) -> None:
+    """Import a DSV4 plugin for its registration side effects.
+
+    A plugin that raises on import (e.g. missing optional kernel library) must
+    not take the whole model down: the model stays importable and the real
+    error surfaces when the affected path is used.
+    """
+    try:
+        __import__(import_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "DSV4 side-effect import failed: %s -> %s. DSV4 will still register, "
+            "but the affected plugin may be unavailable.",
+            import_path,
+            exc,
+        )
+
+
+# Registers the kt CPU-expert wrapper in quant_method_registry (priority 20) so
+# FusedMoE wraps the DSV4 MXFP4 method without the MoE layer importing it.
+_try_side_effect("sglang.srt.layers.moe.kt_ep_wrapper")
+
+
 _FP8_WO_A_GEMM = envs.SGLANG_OPT_FP8_WO_A_GEMM.get()
 _FP8_WO_A_UE8M0 = _FP8_WO_A_GEMM and DEEPGEMM_SCALE_UE8M0
 
@@ -610,6 +634,15 @@ def _apply_wo_a_bf16_matmul(
                 "falling back to einsum for the rest of this process: %s",
                 err,
             )
+    # S3: one-token decode is a memory-bound grouped GEMV. Off unless
+    # SGLANG_KT_FUSED_GEMV=1; identical contraction, no host callback, so it is
+    # CUDA-graph capturable (falls back during capture for unseen shapes).
+    if is_decode and o.shape[0] == 1 and not emit_fp8 and not fuse_mxfp8_quant:
+        from sglang.kernels.ops.gemm.dsv4_m1_gemv import try_gemv_batched
+
+        fused = try_gemv_batched(o, wo_a)
+        if fused is not None:
+            return fused
     return torch.einsum("tgd,grd->tgr", o, wo_a)
 
 
@@ -975,10 +1008,14 @@ bcg_deepseek_v4_write_tail_source_kv = eager_on_graph(
 
 
 def deepseek_v4_engram_hash_ids(
-    hasher, input_ids: torch.Tensor, out: torch.Tensor
+    hasher, input_ids: torch.Tensor, out: torch.Tensor, forward_batch
 ) -> None:
     # The hasher reads per-request rows, so it cannot run inside the CUDA graph.
-    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    # The batch arrives as a break argument: the tc_piecewise context only
+    # exists on the prefill piecewise path, so reading it here crashed every
+    # breakable-graph decode/verify capture (AttributeError on None). For a
+    # decode/target-verify graph the capture-time batch object is the static
+    # one whose buffers load_batch refreshes before each replay.
     out.copy_(hasher(input_ids, forward_batch))
 
 
@@ -4406,7 +4443,10 @@ class DeepseekV4Model(nn.Module):
                 if is_in_breakable_cuda_graph():
                     hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
                     bcg_deepseek_v4_engram_hash_ids(
-                        self.engram_hasher, global_input_ids, hash_ids
+                        self.engram_hasher,
+                        global_input_ids,
+                        hash_ids,
+                        forward_batch,
                     )
                 else:
                     hash_ids = self.engram_hasher(global_input_ids, forward_batch)
@@ -4421,7 +4461,9 @@ class DeepseekV4Model(nn.Module):
                 forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
             ):
                 hash_ids = self.engram_hasher.new_hash_ids(input_ids)
-                bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
+                bcg_deepseek_v4_engram_hash_ids(
+                    self.engram_hasher, input_ids, hash_ids, forward_batch
+                )
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
         tail = None
@@ -4643,7 +4685,11 @@ class DeepseekV4Model(nn.Module):
                 state = state.with_residual(hidden_states)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
-            if capture_dspark and i in self.dspark_layers_to_capture:
+            if (
+                capture_dspark
+                and i in self.dspark_layers_to_capture
+                and not envs.SGLANG_DSPARK_CAPTURE_AFTER_LAYER.get()
+            ):
                 from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 
                 # The draft head reads the attention input of its target layers.
@@ -4686,6 +4732,26 @@ class DeepseekV4Model(nn.Module):
                         forward_batch=forward_batch,
                         input_ids_global=input_ids_global,
                     )
+            if (
+                _is_cuda
+                and capture_dspark
+                and i in self.dspark_layers_to_capture
+                and envs.SGLANG_DSPARK_CAPTURE_AFTER_LAYER.get()
+            ):
+                from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+                # Upstream DSpark captures each target layer *after* it runs
+                # (target hidden = completed layer output, no +1 offset).
+                completed = hc_boundary.materialize(
+                    hidden_states, forward_batch, consume=False
+                )
+                # materialize() returns the HcState; DSpark needs its residual
+                # (the completed layer output), not the state object.
+                aux = completed.residual
+                if tail is not None and i < self.late_layer_start:
+                    aux = tail.rows(aux)
+                mhc_stream_mean(aux, out=dspark_aux_hidden_states.slot(aux[:, 0]))
+                del aux, completed
         if _is_cuda:
             state = residual_batch.read_output(
                 hidden_states, forward_batch, hc_boundary.FinalRead(), None
@@ -5145,6 +5211,29 @@ class DeepseekV4ForCausalLM(
         "image_end",
         "image_newline",
     )
+
+    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
+        # Env-gated (default off) DSV4.1 attention QKV FP8-activation path:
+        # capture records a dummy forward without executing it, so the first-use
+        # BF16 weight expansion must be materialized here, outside capture.
+        from sglang.srt.layers.quantization import dsv41_attn_fp8_act
+
+        dsv41_attn_fp8_act.prepare_model_weights(self)
+
+        # Env-gated (default off) m=1 fused GEMV: `--skip-server-warmup` means no
+        # eager decode runs before capture, so the Triton kernels would not be
+        # compiled yet and the capture would silently record cuBLAS.  Compile and
+        # launch them once per eligible shape here, still outside capture.
+        from sglang.kernels.ops.gemm import dsv4_m1_gemv
+
+        dsv4_m1_gemv.precompile_for_model(self)
+
+        # Env-gated (default off) S4 tiny-kernel fusion: the mHC fused kernels
+        # are Triton kernels first launched in decode, so prime them here for the
+        # same `--skip-server-warmup` reason (flag=0 logs one line and returns).
+        from sglang.srt.models import deepseek_v4_mhc
+
+        deepseek_v4_mhc.precompile_for_model(self)
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:

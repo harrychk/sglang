@@ -943,6 +943,40 @@ def _registered_device_ptr(host_ptr: int) -> int:
     return device_ptr.value
 
 
+_INTERLEAVE_POLICY_LOGGED = False
+
+
+def _numa_interleave_all() -> None:
+    """Set this thread's memory policy to interleave across all NUMA nodes.
+
+    kt-kernel's worker pools call ``hwloc_set_membind``/``numa_bind`` while
+    they are brought up. On a 4-node host the engram table (~101 GB per layer)
+    otherwise lands on the launching node (192 GB) and the OOM killer fires
+    before the second table fits. numactl on the launcher is not enough because
+    the table is faulted in the scheduler's thread; set the policy here, right
+    before the mapping is created.
+    """
+    global _INTERLEAVE_POLICY_LOGGED
+    try:
+        libnuma = ctypes.CDLL("libnuma.so.1")
+        libnuma.numa_set_interleave_mask.restype = ctypes.c_int
+        libnuma.numa_set_interleave_mask.argtypes = [ctypes.c_void_p]
+        all_nodes = ctypes.c_void_p.in_dll(libnuma, "numa_all_nodes_ptr")
+        if libnuma.numa_set_interleave_mask(all_nodes) == 0:
+            if not _INTERLEAVE_POLICY_LOGGED:
+                _INTERLEAVE_POLICY_LOGGED = True
+                logger.info(
+                    "Engram host table: memory policy set to interleave across all NUMA nodes"
+                )
+    except (OSError, ValueError):
+        if not _INTERLEAVE_POLICY_LOGGED:
+            _INTERLEAVE_POLICY_LOGGED = True
+            logger.warning(
+                "Engram host table: libnuma interleave unavailable; the table "
+                "may land on one NUMA node and hit the OOM killer"
+            )
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
@@ -953,6 +987,7 @@ class _HostTable:
 
     def __init__(self, replication: str, nbytes: int, name: str, group):
         self.replication = replication
+        _numa_interleave_all()
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
@@ -985,6 +1020,12 @@ class _HostTable:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
             group.barrier()
+            # Fault the table in this thread (whose policy is now interleave)
+            # so the kernel spreads it over all nodes instead of one 192 GB node.
+            try:
+                self.mm.madvise(23)  # MADV_POPULATE_WRITE
+            except (OSError, ValueError):
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
@@ -2110,6 +2151,218 @@ def engram_gate(
     return out
 
 
+_AUDIT_CONTROL_CACHE: dict[str, tuple[int, dict]] = {}
+_AUDIT_SEQ = 0
+_AUDIT_DIRS_READY: set[str] = set()
+
+
+def _audit_flag(value) -> bool:
+    return str(value).strip().lower() not in ("", "0", "false", "no", "off", "none")
+
+
+def _engram_audit_cfg() -> Optional[dict]:
+    """Audit configuration, or None unless ``SGLANG_ENGRAM_AUDIT_DIR`` is set.
+
+    Debug only: with the directory set, :meth:`Engram.forward` dumps the last row
+    of an eager target-only extend and can disable or rescale the gated value.
+    ``control.json`` in that directory overrides ``disable``/``scale``/``tag``/
+    ``python_gate``/``dump`` at runtime, re-read whenever its mtime changes, so
+    one server load serves every causal variant. Without the environment
+    variable this returns None and the forward path is unchanged.
+    """
+    directory = os.environ.get("SGLANG_ENGRAM_AUDIT_DIR")
+    if not directory:
+        return None
+    layers = os.environ.get("SGLANG_ENGRAM_AUDIT_LAYERS", "1,14")
+    cfg = {
+        "dir": directory,
+        "scale": float(os.environ.get("SGLANG_ENGRAM_AUDIT_SCALE", "1.0") or 1.0),
+        "disable": _audit_flag(os.environ.get("SGLANG_ENGRAM_AUDIT_DISABLE", "0")),
+        "layers": frozenset(
+            int(part) for part in str(layers).replace(" ", ",").split(",") if part
+        ),
+        "tag": "audit",
+        "python_gate": False,
+        "dump": True,
+    }
+    path = os.path.join(directory, "control.json")
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        return cfg
+    try:
+        cached = _AUDIT_CONTROL_CACHE.get(path)
+        if cached is not None and cached[0] == mtime:
+            override = cached[1]
+        else:
+            with open(path) as f:
+                obj = json.load(f)
+            override = {
+                "scale": float(obj.get("scale", cfg["scale"])),
+                "disable": bool(obj.get("disable", cfg["disable"])),
+                "tag": str(obj.get("tag", cfg["tag"])),
+                "python_gate": bool(obj.get("python_gate", cfg["python_gate"])),
+                "dump": bool(obj.get("dump", cfg["dump"])),
+            }
+            _AUDIT_CONTROL_CACHE[path] = (mtime, override)
+        cfg.update(override)
+    except (OSError, ValueError, TypeError):
+        # A concurrent rewrite can expose a partial file; keep the last good one.
+        cached = _AUDIT_CONTROL_CACHE.get(path)
+        if cached is not None:
+            cfg.update(cached[1])
+    return cfg
+
+
+def _engram_audit_active(
+    cfg: dict, engram: "Engram", x: torch.Tensor, forward_batch
+) -> bool:
+    """Whether this call is the eager last row of a plain extend forward."""
+    if engram.layer_id not in cfg["layers"]:
+        return False
+    if forward_batch is None or x.ndim != 3 or x.shape[0] == 0:
+        return False
+    mode = forward_batch.forward_mode
+    if not mode.is_extend() or mode.is_target_verify():
+        return False
+    if is_in_breakable_cuda_graph():
+        return False
+    try:
+        if torch.cuda.is_current_stream_capturing():
+            return False
+    except RuntimeError:
+        return False
+    return True
+
+
+def _engram_audit_gate(
+    engram: "Engram", x_row: torch.Tensor, kv_row: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The gate of one row, recomputed in fp32 exactly as the Triton kernel does."""
+    hc_mult, dim = x_row.shape
+    key = kv_row[: hc_mult * dim].float().unflatten(0, (hc_mult, dim))
+    weight = engram.q_weight.float() * engram.k_weight.float()
+    rstd = torch.rsqrt(x_row.square().mean(-1) + engram.eps) * torch.rsqrt(
+        key.square().mean(-1) + engram.eps
+    )
+    dot = (x_row * weight * key).sum(-1) * rstd * dim**-0.5
+    gate = torch.sigmoid(
+        torch.copysign(dot.abs().clamp_min(engram.clamp_value).sqrt(), dot)
+    )
+    return gate, dot, rstd
+
+
+def _engram_audit_forward(
+    engram: "Engram",
+    cfg: dict,
+    x: torch.Tensor,
+    emb: torch.Tensor,
+    kv: torch.Tensor,
+    hash_ids: torch.Tensor,
+    input_ids: Optional[torch.Tensor],
+    out: torch.Tensor,
+    forward_batch,
+) -> torch.Tensor:
+    """Dump one audited last row and optionally return a counterfactual row.
+
+    ``SGLANG_ENGRAM_AUDIT_DISABLE`` returns ``x`` for that row; a ``scale`` other
+    than 1 (or ``python_gate``) rewrites it as ``x + scale * gate * value`` with
+    the gate recomputed in fp32. Only the last row is touched: for a single
+    request it is the row that predicts the next token, and earlier rows cannot
+    depend on it.
+    """
+    global _AUDIT_SEQ
+    hc_mult, dim = x.shape[-2:]
+    row = x.shape[0] - 1
+    x_row = x[row].float()
+    kv_row = kv[row].float()
+    value = kv_row[hc_mult * dim :]
+    gate, dot, rstd = _engram_audit_gate(engram, x_row, kv_row)
+    returned = out
+    if cfg["disable"]:
+        returned = out.clone()
+        returned[row] = x[row]
+    elif cfg["scale"] != 1.0 or cfg["python_gate"]:
+        returned = out.clone()
+        returned[row] = (x_row + (gate * cfg["scale"]).unsqueeze(-1) * value).to(
+            x.dtype
+        )
+    if cfg["dump"]:
+        _AUDIT_SEQ += 1
+        seq = _AUDIT_SEQ
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(cfg["tag"]))[:48] or "audit"
+        rank = torch.cuda.current_device()
+        with torch.no_grad():
+            eff = (out[row].float() - x_row) / value
+            ids = [] if input_ids is None else input_ids[-8:].tolist()
+            meta = {
+                "seq": seq,
+                "layer": engram.layer_id,
+                "tag": tag,
+                "rank": rank,
+                "pid": os.getpid(),
+                "tokens": int(x.shape[0]),
+                "staged": bool(
+                    forward_batch is not None
+                    and getattr(forward_batch, "engram_staged_rows", None) is not None
+                ),
+                "mode": (
+                    str(forward_batch.forward_mode)
+                    if forward_batch is not None
+                    else ""
+                ),
+                "last_inputs": [int(t) for t in ids],
+                "last_position": (
+                    int(forward_batch.positions[-1])
+                    if forward_batch is not None
+                    and getattr(forward_batch, "positions", None) is not None
+                    and forward_batch.positions.numel()
+                    else None
+                ),
+                "scale": cfg["scale"],
+                "disable": cfg["disable"],
+                "python_gate": cfg["python_gate"],
+                "gate": [float(g) for g in gate.tolist()],
+                "eff_gate_mean": [float(g) for g in eff.mean(-1).tolist()],
+                "eff_gate_std": [float(g) for g in eff.std(-1).tolist()],
+                "x_abs_mean": float(x_row.abs().mean()),
+                "value_abs_mean": float(value.abs().mean()),
+                "kv_abs_mean": float(kv_row.abs().mean()),
+            }
+            arrays = {
+                "x": x_row.cpu().numpy(),
+                "hash_ids": hash_ids[row].detach().cpu().numpy(),
+                "emb": emb[row].float().cpu().numpy(),
+                "kv": kv_row.cpu().numpy(),
+                "out_kernel": out[row].float().cpu().numpy(),
+                "out_returned": returned[row].float().cpu().numpy(),
+                "gate": gate.cpu().numpy(),
+                "dot": dot.cpu().numpy(),
+                "rstd": rstd.cpu().numpy(),
+                "eff_gate": eff.cpu().numpy(),
+            }
+        directory = cfg["dir"]
+        if directory not in _AUDIT_DIRS_READY:
+            os.makedirs(directory, exist_ok=True)
+            _AUDIT_DIRS_READY.add(directory)
+        stem = f"{tag}_L{engram.layer_id}_tp{rank}_s{seq:04d}"
+        np.savez(os.path.join(directory, stem + ".npz"), **arrays)
+        meta["file"] = stem + ".npz"
+        with open(os.path.join(directory, "index.jsonl"), "a") as f:
+            f.write(json.dumps(meta) + "\n")
+        meta["gate"] = meta["eff_gate_mean"]
+        logger.info(
+            "engram audit dump %s layer=%d tokens=%d gate=%s disable=%s scale=%s",
+            stem,
+            engram.layer_id,
+            x.shape[0],
+            [round(g, 4) for g in meta["eff_gate_mean"]],
+            cfg["disable"],
+            cfg["scale"],
+        )
+    return returned
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -2122,6 +2375,7 @@ class Engram(nn.Module):
         image_token_id: Optional[int] = None,
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.layer_hash_index = layout.layer_ids.index(layer_id)
         self.image_token_id = image_token_id
         self.eps = config.rms_norm_eps
@@ -2180,12 +2434,19 @@ class Engram(nn.Module):
             # Nothing to gate, and the MXFP8 quantize behind wkv rejects an
             # empty M.
             return x
-        return self.gate(
+        kv = self.project(emb)
+        out = self.gate(
             x,
-            self.project(emb),
+            kv,
             input_ids=input_ids,
             gate_basis=gate_basis,
         )
+        audit = _engram_audit_cfg()
+        if audit is not None and _engram_audit_active(audit, self, x, forward_batch):
+            return _engram_audit_forward(
+                self, audit, x, emb, kv, hash_ids, input_ids, out, forward_batch
+            )
+        return out
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
         """[T, (hc_mult + 1) * dim] keys and shared value of looked-up rows [T, cols, head_dim]."""

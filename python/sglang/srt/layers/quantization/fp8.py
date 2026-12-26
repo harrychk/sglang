@@ -57,6 +57,7 @@ from sglang.srt.layers.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.layers.quantization import dsv41_attn_fp8_act
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -481,7 +482,21 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
-            return Fp8LinearMethod(self)
+            method = Fp8LinearMethod(self)
+            # Env-gated (default off) DSV4.1 non-expert FP8 native target
+            # path: keeps the checkpoint block-FP8 weight at load, quantizes
+            # the activation on the fastllm/official block-32 E4M3 recipe for
+            # M>8/M==1 (raw BF16 for the 2..8-row W8A16 mode), and runs a
+            # native fused Triton kernel that dequantizes the weight per tile
+            # (no BF16 weight copy at load or first use).  Only the [32, 32]
+            # block layout the kernel implements is claimed; unquantized,
+            # per-tensor and MXFP8 layers stay on their existing path.
+            method.dsv41_attn_fp8_act = None
+            if list(self.weight_block_size or []) == [32, 32]:
+                method.dsv41_attn_fp8_act = dsv41_attn_fp8_act.policy_for_prefix(
+                    prefix
+                )
+            return method
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
@@ -554,6 +569,20 @@ class Fp8Config(QuantizationConfig):
                 return NPUW4A8MXFP4FusedMoEMethod(prefix=prefix)
 
             backend = get_moe_runner_backend()
+            if self.is_fp4_experts and not is_npu():
+                # DeepSeek-V4.1 fp4 experts under the kt CPU-expert offload: the
+                # kt wrapper needs a method that is inert when every expert
+                # stays on the CPU. The predicate (model_type, kt args,
+                # capability) lives in mxfp4_deepseek and returns None for
+                # every other run, leaving the backends below untouched.
+                from sglang.srt.layers.quantization.mxfp4_deepseek import (
+                    maybe_wrap_deepseek_mxfp4,
+                )
+
+                kt_mxfp4_method = maybe_wrap_deepseek_mxfp4(fp8_method, self, prefix)
+                if kt_mxfp4_method is not None:
+                    return kt_mxfp4_method
+
             # With lora_marlin, the LoRA MoE runner owns the expert forward.
             if self.is_fp4_experts and (
                 backend.is_marlin() or backend.is_lora_marlin()
@@ -626,6 +655,74 @@ def _loading_presharded() -> bool:
     )
 
 
+_DEQUANT_BF16_LOGGED: set = set()
+
+
+def _ue8m0_scale_to_fp32(scale: torch.Tensor) -> torch.Tensor:
+    """Decode a ue8m0 scale tensor to fp32 multipliers ``2**(e - 127)``.
+
+    A block-fp8 layer can carry its scales in three forms at load time: fp32
+    (the loader converted the checkpoint's E8M0 tensor into the fp32
+    ``weight_scale_inv`` parameter created by ``create_fp8_weight_``),
+    ``float8_e8m0fnu`` (torch >= 2.8 decodes it), or the raw uint8 exponent
+    bytes that older builds and some kernels keep.
+    """
+    if scale.dtype == torch.float32:
+        return scale
+    if scale.dtype == torch.uint8:
+        # Exponent byte -> fp32 bit pattern; ue8m0 and fp32 share bias 127.
+        return (scale.to(torch.int32) << 23).view(torch.float32)
+    try:
+        return scale.float()
+    except RuntimeError:  # pragma: no cover - torch without E8M0 conversion
+        return (scale.view(torch.uint8).to(torch.int32) << 23).view(torch.float32)
+
+
+def dequant_block_fp8_ue8m0(
+    weight: torch.Tensor,
+    scale: torch.Tensor,
+    block: int = 32,
+) -> torch.Tensor:
+    """Dequantize a square-block FP8 (E4M3) weight with ue8m0 scales to bf16.
+
+    ``weight`` is ``[N, K]`` (out, in), exactly the layout the weight loader
+    fills. ``scale`` is ``[ceil(N/block), ceil(K/block)]`` in any form accepted
+    by :func:`_ue8m0_scale_to_fp32`. Rows/columns outside the block grid are
+    zero-padded for the reshape and dropped again, so a shard whose last block
+    is partial still dequantizes.
+
+    Both E4M3 values (3 mantissa bits) and the pow2 scales are exactly
+    representable in bf16, so the result equals a full fp32 dequantization
+    bit-for-bit -- the bf16 weights introduce no additional rounding error.
+
+    The caller is expected to slice row chunks before calling this on a large
+    weight: the fp32 staging buffer is 4 bytes per weight element.
+    """
+    n, k = weight.shape
+    pad_n = (-n) % block
+    pad_k = (-k) % block
+    if pad_n or pad_k:
+        padded = torch.zeros(
+            (n + pad_n, k + pad_k), dtype=weight.dtype, device=weight.device
+        )
+        padded[:n, :k] = weight
+        weight = padded
+    n_padded, k_padded = weight.shape
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    blocks_n, blocks_k = n_padded // block, k_padded // block
+    mult = _ue8m0_scale_to_fp32(scale).to(torch.float32)
+    if tuple(mult.shape) != (blocks_n, blocks_k):
+        raise ValueError(
+            f"block-fp8 scale shape {tuple(mult.shape)} does not match weight "
+            f"shape {tuple(weight.shape)} for block size {block}"
+        )
+    deq = weight.to(torch.float32)
+    # In-place multiply keeps the chunk at one fp32 staging buffer.
+    deq.view(blocks_n, block, blocks_k, block).mul_(mult[:, None, :, None])
+    return deq.view(n_padded, k_padded)[:n, :k].to(torch.bfloat16)
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -681,6 +778,17 @@ class Fp8LinearMethod(LinearMethodBase):
             and getattr(self.quant_config, "scale_fmt", None) != "ue8m0"
             and not envs.SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8.get()
         )
+
+        self.dequant_block_to_bf16 = self._resolve_dequant_block_to_bf16()
+        if self.dequant_block_to_bf16:
+            # SM8x has no E4M3 tensor-core mma. For the V4.1 [32,32] block
+            # format both remaining fallbacks lose: the Triton bf16-upcast GEMM
+            # is ~7x slower than bf16 cuBLAS, and the auto-Marlin enable above
+            # would build a group_size=32 layout the Marlin kernels do not
+            # support. Dequantizing once at load is the fast path, so it must
+            # also win over the auto enable (and an explicit force, which has
+            # SGLANG_MXFP8_DENSE_BF16_DEQUANT=off as its escape hatch).
+            self.use_marlin = False
         self.w8a8_block_fp8_linear = None
         self.w8a8_mxfp8_linear = None
         self.mxfp8_dense_backend = None
@@ -723,6 +831,149 @@ class Fp8LinearMethod(LinearMethodBase):
         )
         self.use_aiter_fp8_per_token = envs.SGLANG_USE_AITER_FP8_PER_TOKEN.get()
         self.use_per_token_if_dynamic = False
+        # Set by Fp8Config.get_quant_method when the env-gated DSV4.1
+        # FP8-native path claims this layer (see dsv41_attn_fp8_act.py).
+        self.dsv41_attn_fp8_act = None
+
+    def _resolve_dequant_block_to_bf16(self) -> bool:
+        """Whether this layer's block-fp8 weights are dequantized to bf16 at load.
+
+        Pre-Hopper GPUs (SM80-SM89, e.g. the RTX A6000) have no E4M3 tensor-core
+        mma. For the V4.1 ``[32, 32]`` dense format the two fallbacks are both
+        bad: the Triton bf16-upcast GEMM measured 1.4 ms at M=1 for a 5120x5120
+        linear where bf16 cuBLAS takes 0.21 ms (11.5 vs 0.48 ms at M=512), and
+        the Marlin path the method auto-enables for SM80-SM89 requires a
+        group_size=32 layout that ``prepare_fp8_layer_for_marlin`` does not
+        support. So pay 2x weight memory once (V4.1 dense: 6.4 -> 12.8 GB, which
+        fits the 48 GB cards) and run every token through bf16 tensor cores.
+
+        ``SGLANG_MXFP8_DENSE_BF16_DEQUANT`` gates the decision:
+        - ``auto`` (default): only pre-Hopper CUDA and only ``[32, 32]`` blocks;
+        - ``on`` (or ``1``): force the dequant for any square block format;
+        - ``off`` (or ``0``): keep the fp8/Marlin path even on SM86.
+        """
+        if not self.block_quant or self.use_mxfp8 or self.convert_mxfp8_to_block:
+            return False
+        block = self.weight_block_size
+        if block is None or block[0] != block[1]:
+            # MXFP8's [1, 32] is not a square block grid; never this path.
+            return False
+        mode = envs.SGLANG_MXFP8_DENSE_BF16_DEQUANT.get().strip().lower()
+        if mode in ("off", "0", "false", "no"):
+            return False
+        if mode in ("on", "1", "true", "yes"):
+            return True
+        if mode != "auto":
+            logger.warning(
+                "SGLANG_MXFP8_DENSE_BF16_DEQUANT=%r is not one of auto/on/off; "
+                "falling back to auto",
+                mode,
+            )
+        if block != [32, 32]:
+            # 128x128 block-fp8 is what Marlin's group-128 kernels are built
+            # and tested for; leave those layers on the existing path.
+            return False
+        major, _minor = get_device_capability()
+        return major is not None and major < 9
+
+    def _dequant_block_fp8_weight_to_bf16(self, layer: Module) -> bool:
+        """Replace a block-fp8 weight with its bf16 expansion, in row chunks.
+
+        Returns False when the layer must keep fp8: the weight is no longer
+        fp8 (a repeated call), it has no scales, or the model consumes the fp8
+        weight directly (``keep_plain_weight_layout``).
+
+        Chunking at 256 rows caps the fp32 staging buffer at
+        ``256 * K * 4`` bytes instead of ``N * K * 4``: for a 5120x5120 layer
+        that is 5 MB rather than 100 MB, and it holds even for a single-GPU
+        (TP=1) load where nothing else is sharded. The fp8 weight is released
+        with the parameter rebind, so the steady-state cost is exactly the
+        bf16 weight.
+        """
+        weight = layer.weight
+        scale = getattr(layer, "weight_scale_inv", None)
+        if getattr(self, "dsv41_attn_fp8_act", None) is not None:
+            # Keep the checkpoint block-FP8 weight: the env-gated DSV4.1
+            # FP8-native path dequantizes per tile in its fused kernel (or
+            # expands on first use in legacy cache mode), and its activation
+            # quantization needs the FP8 contract at load.
+            return False
+        if scale is None:
+            # Non-block serialized checkpoints call the scale weight_scale; the
+            # block path above always names it weight_scale_inv.
+            scale = getattr(layer, "weight_scale", None)
+        if (
+            weight.dtype != torch.float8_e4m3fn
+            or scale is None
+            or getattr(layer, "keep_plain_weight_layout", False)
+        ):
+            return False
+        data = weight.data if isinstance(weight, Parameter) else weight
+        scale = scale.data if isinstance(scale, Parameter) else scale
+        if not data.is_contiguous():
+            data = data.contiguous()
+        block = self.weight_block_size[0]
+        num_rows, num_cols = data.shape
+        dequanted = torch.empty(
+            (num_rows, num_cols), dtype=torch.bfloat16, device=data.device
+        )
+        chunk_rows = 256
+        for start in range(0, num_rows, chunk_rows):
+            end = min(start + chunk_rows, num_rows)
+            # Scale rows are block-granular: ceil() the end so a partially
+            # filled last chunk still sees its block scale.
+            dequanted[start:end] = dequant_block_fp8_ue8m0(
+                data[start:end],
+                scale[start // block : (end + block - 1) // block],
+                block=block,
+            )
+        layer.weight = Parameter(dequanted, requires_grad=False)
+        # The scale tensors are dead once the weight is bf16. NULL them (rather
+        # than leave stale fp8 metadata) so no later pass re-reads raw ue8m0
+        # bytes into a parameter this method no longer consumes.
+        layer.weight_scale_inv = None
+        if hasattr(layer, "weight_scale"):
+            layer.weight_scale = None
+        layer.input_scale = None
+        layer._block_fp8_dequanted_to_bf16 = True
+        if (num_rows, num_cols) not in _DEQUANT_BF16_LOGGED:
+            _DEQUANT_BF16_LOGGED.add((num_rows, num_cols))
+            logger.info(
+                "Dequantized [%d,%d] block-fp8 dense weights to bf16 at load "
+                "(N=%d, K=%d): the pre-Hopper fp8/Marlin fallbacks are slower.",
+                block,
+                block,
+                num_rows,
+                num_cols,
+            )
+        return True
+
+    @staticmethod
+    def _dequant_fp8_input_to_bf16(
+        x: tuple, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Dequantize a pre-quantized fp8 activation tuple for the bf16 path.
+
+        Some fused RMSNorm+FP8 producers hand ``(fp8, scale[, orig_dtype])``
+        straight to the linear. The weight is bf16 by then, so the activation
+        has to come back too; the ``M * K`` scaling is negligible next to the
+        GEMM. ``scale`` may be per-tensor, per-token or per-token-group.
+        """
+        q, mult = x[0], _ue8m0_scale_to_fp32(x[1])
+        q_float = q.to(torch.float32)
+        mult = mult.to(torch.float32)
+        num_rows = q_float.numel() // q_float.shape[-1]
+        if mult.numel() == 1 or mult.numel() == num_rows:
+            scaled = q_float * mult.reshape(*q_float.shape[:-1], 1)
+            return scaled.to(dtype)
+        groups = q_float.shape[-1] // mult.shape[-1]
+        if groups * mult.shape[-1] != q_float.shape[-1]:
+            raise ValueError(
+                f"cannot dequantize fp8 activation {tuple(q.shape)} with scale "
+                f"of shape {tuple(mult.shape)}"
+            )
+        scaled = q_float.reshape(*q_float.shape[:-1], -1, groups) * mult.unsqueeze(-1)
+        return scaled.reshape(q_float.shape).to(dtype)
 
     @staticmethod
     def validate_block_quant_shapes(
@@ -1477,6 +1728,22 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.cpu_fp8_packed = False
 
     def process_weights_after_loading(self, layer: Module) -> None:
+        if getattr(self, "dsv41_attn_fp8_act", None) is not None:
+            # Env-gated DSV4.1 FP8-native path: leave the checkpoint FP8
+            # weight and its scales untouched.  The fused kernel dequantizes
+            # per K tile at run time (and the legacy `cache` kernel mode
+            # expands on first use), so the loader never allocates a full BF16
+            # copy.
+            if dsv41_attn_fp8_act.prepare_layer(layer):
+                return
+        if self.dequant_block_to_bf16:
+            if self._dequant_block_fp8_weight_to_bf16(layer):
+                # bf16 weight, no scales: skip the block-scale, Marlin and fp8
+                # tail below entirely.
+                return
+            if layer.weight.dtype == torch.bfloat16:
+                # Already expanded by an earlier process_weights call.
+                return
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1673,6 +1940,27 @@ class Fp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if getattr(self, "dsv41_attn_fp8_act", None) is not None:
+            # Env-gated DSV4.1 FP8-native path: FP8 weight kept at load,
+            # per-M activation mode (E4M3 block-32 fake-quant for M>8/M==1,
+            # raw BF16 for 2..8), fused per-tile weight dequant + BF16
+            # tensor-core GEMM with FP32 accumulation (`cache` kernel mode is
+            # the legacy first-use BF16 expansion).
+            return dsv41_attn_fp8_act.apply_linear(
+                layer, x, bias, self.dsv41_attn_fp8_act
+            )
+        if self.dequant_block_to_bf16 and layer.weight.dtype == torch.bfloat16:
+            # Dequant-at-load: no activation quantization and no fp8 GEMM. A
+            # plain bf16 F.linear (cuBLAS) handles 2D/3D activations and the
+            # bias add, so the block kernel's output view/reshape is not needed.
+            if isinstance(x, tuple):
+                x = self._dequant_fp8_input_to_bf16(x, layer.weight.dtype)
+            elif x.dtype != layer.weight.dtype:
+                # The checkpoint dtype is bf16 in practice; keep fp16 models on
+                # the same bf16 weight (E4M3*pow2 can overflow fp16 anyway).
+                x = x.to(layer.weight.dtype)
+            return F.linear(x, layer.weight, bias)
+
         if self.use_marlin:
             return torch.ops.sglang.apply_fp8_marlin_linear(
                 input=x,

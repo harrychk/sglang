@@ -22,6 +22,7 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
@@ -36,6 +37,7 @@ from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
 from sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode import (
     mhc_post_combine_norm_decode,
 )
+from sglang.kernels.ops.layernorm.mhc_post_combine_norm import mhc_post_combine_norm
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
 from sglang.kernels.ops.quantization.fp8_kernel import (
     create_per_token_group_quant_fp8_output_scale,
@@ -66,6 +68,7 @@ from sglang.srt.utils import (
 )
 
 _is_cpu = is_cpu() and cpu_has_amx_support()
+logger = logging.getLogger(__name__)
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _model_ops = current_platform.get_dsv4_model_ops()
@@ -118,6 +121,82 @@ def empty_deepgemm_mxfp8_pair(
 
 def fused_mhc_tp_ok(tp_size: int) -> bool:
     return tp_size in _FUSED_MHC_TP_SIZES
+
+
+def tiny_fuse_mhc() -> bool:
+    """S4 tiny-kernel fusion (default off).  Only the generic sm86-style path
+    is served: the Blackwell/hopper fused forms above keep their own kernels."""
+    return (
+        envs.SGLANG_KT_TINY_FUSE.get()
+        and envs.SGLANG_KT_TINY_FUSE_MHC.get()
+        and not get_platform().is_blackwell
+        and not get_platform().is_sm90
+    )
+
+
+def precompile_for_model(model) -> None:
+    """Compile the S4 mHC Triton kernels before CUDA-graph capture.
+
+    ``--skip-server-warmup`` leaves no eager decode before capture, and a Triton
+    first launch inside capture is illegal.  The two fused kernels are new (C:
+    post+combine+norm, D: reduce+sinkhorn), so prime both here with the model's
+    own weights (read-only) and a zero activation -- the same policy S3 uses for
+    the fused GEMV.  Failures only warn: the flag=0 path stays untouched.
+    """
+    if not tiny_fuse_mhc():
+        logger.info("S4 tiny-fuse mHC: disabled, skip precompile")
+        return
+    try:
+        hcs, seen = [], set()
+        for _, mod in model.named_modules():
+            for value in vars(mod).values():
+                if isinstance(value, HcSubLayer) and id(value) not in seen:
+                    seen.add(id(value))
+                    hcs.append(value)
+        if not hcs:
+            logger.info("S4 tiny-fuse mHC: no HcSubLayer found, skip precompile")
+            return
+
+        from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn
+
+        dev = torch.device("cuda", torch.cuda.current_device())
+        shapes = set()
+        for hc in hcs:
+            cfg = hc.cfg
+            shapes.add((cfg.mult, cfg.hidden))
+            if not (cfg.mult == 4 and cfg.hidden == 5120):
+                continue
+            x = torch.zeros((1, cfg.hidden * cfg.mult), device=dev, dtype=torch.bfloat16)
+            # D: split-K partial + fused reduce/sinkhorn
+            hc_mix_stats_sinkhorn(
+                x,
+                hc.fn,
+                hc.scale,
+                hc.base,
+                cfg.mult,
+                cfg.sinkhorn_iters,
+                cfg.rms_eps,
+                cfg.eps,
+            )
+            # C: post + next combine + RMSNorm (next norm's weight is the same
+            # shape/dtype on every hyper-connection of this model)
+            mhc_post_combine_norm(
+                torch.zeros((1, cfg.hidden), device=dev, dtype=torch.bfloat16),
+                torch.zeros((1, cfg.mult, cfg.hidden), device=dev, dtype=torch.bfloat16),
+                torch.zeros((1, cfg.mult), device=dev, dtype=torch.float32),
+                torch.zeros((1, cfg.mult, cfg.mult), device=dev, dtype=torch.float32),
+                torch.zeros((1, cfg.mult), device=dev, dtype=torch.float32),
+                hc.norm.weight,
+                hc.norm.variance_epsilon,
+            )
+        torch.cuda.synchronize()
+        logger.info(
+            "S4 tiny-fuse mHC precompile: %d hyper-connection(s), (mult, hidden)=%s",
+            len(hcs),
+            sorted(shapes),
+        )
+    except Exception as exc:  # pragma: no cover - capture must not be blocked
+        logger.warning("S4 tiny-fuse mHC precompile FAILED (capture may fall back): %r", exc)
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +559,31 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.eps,
             )
         return pre, post, comb
+    if (
+        tiny_fuse_mhc()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x_flat.is_contiguous()
+        and 1 <= x_flat.shape[0] <= 8
+        and hc.fn.dtype == torch.float32
+    ):
+        # S4: fuse the split-K reduce with the sinkhorn split (one launch less,
+        # and the fp32 `mixes` buffer is consumed in place).  Same split-K
+        # partial kernel and the same slice accumulation order as the unfused
+        # reduce; only the transcendental lowering (Triton vs TileLang) differs.
+        from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn
+
+        pre, post, comb = hc_mix_stats_sinkhorn(
+            x_flat,
+            hc.fn,
+            hc.scale,
+            hc.base,
+            cfg.mult,
+            cfg.sinkhorn_iters,
+            cfg.rms_eps,
+            cfg.eps,
+        )
+        return pre, post, comb
     if x.is_cuda and torch.version.cuda is not None:
         # cuBLAS/torch reductions can change order with num_tokens; this kernel
         # keeps the mixing and RMS reductions batch-invariant.
@@ -579,6 +683,27 @@ def _combine(
         and (0 < x.shape[0] <= 96 or 4096 <= x.shape[0] <= 65536)
         and not is_batch_invariant_mode_enabled()
     )
+    if (
+        tiny_fuse_mhc()
+        and x.is_cuda
+        and not quantize
+        and cfg.pre_from_prev
+        and x.dtype == torch.bfloat16
+        and apply_pre.stride(1) == 1
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and norm.weight.dtype == torch.bfloat16
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+        and 1 <= x.shape[0] <= 8
+    ):
+        # S4: combine + RMSNorm in one launch (the unfused pair is
+        # _mhc_combine_kernel + RMSNorm).
+        from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
+
+        return hc_combine_norm(
+            x_flat, apply_pre, norm.weight, norm.variance_epsilon
+        )
     if (
         x.is_cuda
         and (get_platform().is_blackwell or hopper_fused)
@@ -871,6 +996,41 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    if (
+        tiny_fuse_mhc()
+        and next is not None
+        and next.hc is not None
+        and next.norm_fusable
+        and cfg.pre_from_prev
+        and y.is_cuda
+        and y.dtype == torch.bfloat16
+        and y.stride(-1) == 1
+        and 1 <= y.shape[0] <= 8
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and residual.dtype == torch.bfloat16
+        and residual.shape == (y.shape[0], 4, 5120)
+        and residual.stride(2) == 1
+        and post_mix.dtype == torch.float32
+        and comb.dtype == torch.float32
+        and pre.dtype == torch.float32
+        and post_mix.stride(1) == 1
+        and comb.stride(2) == 1
+        and pre.stride(1) == 1
+    ):
+        # S4: post + next combine + RMSNorm in one launch (was
+        # mhc_post_tilelang + _mhc_combine_kernel + RMSNorm).  Returns the same
+        # HcNormed shortcut the Blackwell boundary kernel already produces.
+        updated, normalized = mhc_post_combine_norm(
+            y,
+            residual,
+            post_mix,
+            comb,
+            pre,
+            next.norm.weight,
+            next.norm.variance_epsilon,
+        )
+        return HcState(updated, pre, HcNormed(normalized))
     if (
         next is not None
         and next.norm_fusable

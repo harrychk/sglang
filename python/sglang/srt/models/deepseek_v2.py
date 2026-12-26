@@ -123,7 +123,7 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
-from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+from sglang.srt.layers.moe.quant_method_registry import is_wrapped_method
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -296,6 +296,9 @@ logger = logging.getLogger(__name__)
 # One-time SGLANG_OPT_MOE_QUANT_ONCE engagement log (see _moe_quant_once_enabled).
 _moe_quant_once_logged = False
 _is_sail = is_sail()
+
+# One-time SGLANG_KT_OVERLAP_FFN engagement log (see _kt_shared_overlap_eligible).
+_kt_overlap_shared_logged = False
 
 _enable_pcg_dsv2_dual_stream = (
     _is_cuda and envs.SGLANG_ENABLE_PCG_DSV2_DUAL_STREAM.get()
@@ -767,6 +770,40 @@ def _scale_routed_and_add_shared(
 # Picked, not measured: only eager (non-graph) ML4 forwards reach it; larger
 # batches keep the shared expert on the main stream.
 _DEFERRED_SHARED_OVERLAP_MAX_TOKENS = 512
+
+
+def post_moe_routed_scale_factor(
+    quant_method: Any,
+    fused_in_topk: bool,
+    routed_scaling_factor: float,
+) -> float:
+    """Routed scale the model must still apply after the MoE (1.0 when none).
+
+    The kt CPU-expert wrapper's kernel merges the GPU and CPU routed sums
+    without applying ``routed_scaling_factor`` (the fork's kernel returns the
+    un-scaled sum), so the model owns that multiply. The wrapper delegates
+    ``fuse_routed_scaling_factor_in_topk`` from the method it wraps; when Top-K
+    already folded the factor into the routing weights, applying it again here
+    would square it, so this returns 1.0 then.
+    """
+    if is_wrapped_method(quant_method, "kt_ep") and not fused_in_topk:
+        return routed_scaling_factor
+    return 1.0
+
+
+def apply_post_moe_routed_scale(
+    hidden_states: torch.Tensor,
+    quant_method: Any,
+    fused_in_topk: bool,
+    routed_scaling_factor: float,
+) -> torch.Tensor:
+    """Apply :func:`post_moe_routed_scale_factor` in place; a no-op otherwise."""
+    scale = post_moe_routed_scale_factor(
+        quant_method, fused_in_topk, routed_scaling_factor
+    )
+    if scale != 1.0:
+        hidden_states *= scale
+    return hidden_states
 
 
 class DeepseekV2MoE(nn.Module):
@@ -1499,13 +1536,21 @@ class DeepseekV2MoE(nn.Module):
             )
         else:
             final_hidden_states = self.experts(hidden_states, topk_output)
+        # kt CPU-expert offload: its kernel returns the un-scaled routed sum, so
+        # the model applies the routed scale (once) instead of the kernel.
         if (
             not _is_cuda
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
+        else:
+            final_hidden_states = apply_post_moe_routed_scale(
+                final_hidden_states,
+                self.experts.quant_method,
+                self.routed_scaling_factor_fused_in_topk,
+                self.routed_scaling_factor,
+            )
 
         # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
         # Only the quant-once fp8 pair is shared with it; the routed MXFP8 pre-quant is not.
@@ -1608,6 +1653,54 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def _kt_shared_overlap_eligible(
+        self,
+        hidden_states: torch.Tensor,
+        skip_shared_experts: bool,
+    ) -> bool:
+        """SGLANG_KT_OVERLAP_FFN gate: can this FFN hand its shared expert to
+        the KT CPU-expert apply so it runs during the host expert body?
+
+        The reordered body reads ``hidden_states`` only, so it is exact; but it
+        is a host-side rewrite of the launch order, which a captured CUDA graph
+        cannot carry. Restricted to eager, decode-shaped calls with the KT
+        wrapper actually owning the routed experts.
+        """
+        if not envs.SGLANG_KT_OVERLAP_FFN.get():
+            return False
+        if self.shared_experts is None or self.num_fused_shared_experts != 0:
+            return False
+        if (
+            skip_shared_experts
+            or self._fuse_shared_experts_inside_sbo
+            or self._enable_a2a_moe
+        ):
+            return False
+        if not _is_cuda or hidden_states.shape[0] == 0 or hidden_states.shape[0] > 8:
+            return False
+        if (
+            get_is_capture_mode()
+            or is_in_breakable_cuda_graph()
+            or is_in_tc_piecewise_cuda_graph()
+        ):
+            return False
+        quant_method = getattr(self.experts, "quant_method", None)
+        if not (
+            hasattr(quant_method, "set_shared_overlap")
+            and hasattr(quant_method, "take_shared_overlap")
+        ):
+            return False
+        global _kt_overlap_shared_logged
+        if not _kt_overlap_shared_logged:
+            _kt_overlap_shared_logged = True
+            logger.info(
+                "SGLANG_KT_OVERLAP_FFN: shared expert runs between the KT CPU "
+                "submit and sync (layer %s, %d row(s)).",
+                getattr(self, "layer_id", "?"),
+                hidden_states.shape[0],
+            )
+        return True
+
     def forward_normal(
         self,
         hidden_states: torch.Tensor,
@@ -1624,6 +1717,14 @@ class DeepseekV2MoE(nn.Module):
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
+        # SGLANG_KT_OVERLAP_FFN: the KT CPU-expert path blocks the host in its
+        # sync while the GPU stream is idle. The shared expert does not consume
+        # the routed-expert output, so hand it to the wrapper and let it run
+        # between the CPU submit and sync. Eager decode only (a captured graph
+        # cannot carry this host-side rewrite).
+        overlap_shared = self._kt_shared_overlap_eligible(
+            hidden_states, skip_shared_experts
+        )
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1640,6 +1741,7 @@ class DeepseekV2MoE(nn.Module):
                 not defer_shared
                 and not self._fuse_shared_experts_inside_sbo
                 and not skip_shared_experts
+                and not overlap_shared
             ):
                 shared_output = self._forward_shared_experts(
                     hidden_states,
@@ -1697,11 +1799,25 @@ class DeepseekV2MoE(nn.Module):
         overlap_deferred_shared = (
             defer_shared
             and not skip_shared_experts
+            and not overlap_shared
             and self._can_overlap_deferred_shared(hidden_states)
         )
         if overlap_deferred_shared:
             capturing = torch.cuda.is_current_stream_capturing()
             self._fork_alt_stream(hidden_states, pre_quant_input, capturing=capturing)
+        overlap_cb = None
+        if overlap_shared:
+
+            def _overlap_shared():
+                nonlocal shared_output
+                shared_output = self._forward_shared_experts(
+                    hidden_states,
+                    gemm_output_zero_allocator,
+                    pre_quant_input=pre_quant_input,
+                )
+
+            overlap_cb = _overlap_shared
+            self.experts.quant_method.set_shared_overlap(overlap_cb)
 
         if pre_quant_input is not None:
             final_hidden_states = self.experts(
@@ -1714,14 +1830,28 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
+        if overlap_cb is not None:
+            # A fallback backend may not reach the hybrid CPU body at all; run
+            # the shared expert here so its output is never silently dropped.
+            pending_overlap = self.experts.quant_method.take_shared_overlap()
+            if pending_overlap is not None:
+                pending_overlap()
+        # kt CPU-expert offload: its kernel returns the un-scaled routed sum, so
+        # the model applies the routed scale (once) instead of the kernel.
         if (
             not _is_cuda
             and not _is_musa
             and not _is_xpu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
-            or isinstance(self.experts.quant_method, KTEPWrapperMethod)
         ):
             final_hidden_states *= self.routed_scaling_factor
+        else:
+            final_hidden_states = apply_post_moe_routed_scale(
+                final_hidden_states,
+                self.experts.quant_method,
+                self.routed_scaling_factor_fused_in_topk,
+                self.routed_scaling_factor,
+            )
 
         if overlap_deferred_shared:
             shared_output = self._forward_shared_experts_on_alt_stream(
@@ -1735,6 +1865,7 @@ class DeepseekV2MoE(nn.Module):
             and hidden_states.shape[0] > 0
             and not self._fuse_shared_experts_inside_sbo
             and not skip_shared_experts
+            and not overlap_shared
         ):
             shared_output = self._forward_shared_experts(
                 hidden_states,

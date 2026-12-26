@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
+
+# Audit-only A/B: with SGLANG_DSPARK_AUDIT_EAGER_COMMIT=1 the flat static
+# epilogue leaves the context-KV commit to the worker's eager commit_hidden
+# path instead of recording it in the target verify CUDA graph. Read once at
+# import; never set in production.
+_AUDIT_EAGER_COMMIT = os.environ.get("SGLANG_DSPARK_AUDIT_EAGER_COMMIT", "0") == "1"
 
 import msgspec
 import torch
@@ -42,6 +49,7 @@ from sglang.srt.managers.overlap_utils import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
@@ -67,6 +75,26 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+
+
+class _NarrowedIterationIds:
+    """The verify window's iteration plan restricted to its columns.
+
+    ``TargetHiddenKvInjector`` reads only ``write_ids`` from the plan (its SWA
+    rows); a narrowed verify commits only the first columns of the window, so
+    the SWA write ids must be those same columns.
+    """
+
+    def __init__(self, plan: IterationIds, cols: slice) -> None:
+        self._plan = plan
+        self._cols = cols
+
+    def write_ids(self, reader, *, kind=IdSpaceKind.FULL, cols=None):
+        if cols is not None:
+            raise ValueError(
+                "a narrowed verify window cannot re-slice the iteration plan"
+            )
+        return self._plan.write_ids(reader, kind=kind, cols=self._cols)
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
@@ -215,7 +243,9 @@ class TargetVerifyExecutor:
                 self._sim_step_np_seed = tuple(ring[i, 2:3].numpy() for i in range(8))
         self._simulated_acc_len_draw: Optional[SimulatedAccLenDraw] = (
             SimulatedAccLenDraw(
-                self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1
+                self._simulate_acc_len,
+                SIMULATE_ACC_METHOD,
+                self.verify_num_draft_tokens,
             )
             if simulated_num_correct_drafts is not None
             and envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN.get()
@@ -373,7 +403,7 @@ class TargetVerifyExecutor:
             simulated_acc_len = sample_simulated_acc_len(
                 self._simulate_acc_len,
                 SIMULATE_ACC_METHOD,
-                self.gamma + 1,
+                self.verify_num_draft_tokens,
                 generator=rng,
             )
         seed_buf = self._sim_seed_cpu_buf
@@ -469,6 +499,9 @@ class TargetVerifyExecutor:
             capture_hidden_mode=CaptureHiddenMode.FULL,
             live_seq_lens_cpu=batch.seq_lens_cpu,
             iteration_ids=verify_window.iteration_ids,
+            # A narrowed verify window writes only its first columns of the
+            # iteration's plan (verify-all: None, the whole window).
+            iteration_cols=verify_window.iteration_cols,
         )
         batch.out_cache_loc = verify_cache_loc
         if batch.hisparse_coordinator is not None and not batch.forward_mode.is_idle():
@@ -565,8 +598,17 @@ class TargetVerifyExecutor:
         # Ring rows are addressed by position; the plan's window ids are pool slots.
         inject_iteration_ids = None
         if cache_loc is None:
-            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+            cols = verify_window.iteration_cols
+            cache_loc = self.kv_injector.ids_for(
+                verify_window.iteration_ids, cols=cols
+            )
             inject_iteration_ids = verify_window.iteration_ids
+            if cols is not None:
+                # The injector asks the plan for its SWA rows; a narrowed
+                # verify writes only the window's first columns.
+                inject_iteration_ids = _NarrowedIterationIds(
+                    verify_window.iteration_ids, cols
+                )
         extra = {}
         pending, self._pending_commit_kv = self._pending_commit_kv, None
         if pending is not None:
@@ -1087,7 +1129,9 @@ class DsparkVerifyEpilogue:
 
     @property
     def folds_commit(self) -> bool:
-        if self.commit_ctx is None:
+        if self.commit_ctx is None or _AUDIT_EAGER_COMMIT:
+            # The audit arm leaves the commit to the worker's eager
+            # commit_hidden path (the flat static epilogue then skips it).
             return False
         pool = self.commit_ctx.resolve_pool()
         return hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
@@ -1286,6 +1330,9 @@ def build_block_accept(
     if simulated_num_correct_drafts is not None:
         # The accept runs as served; only its length is replaced.
         correct_len = simulated_num_correct_drafts.repeat(bs).to(correct_len.dtype)
+        # A narrow verify window scores only its first verify-1 draft rows; the
+        # simulated length must stay within the output token width.
+        correct_len = correct_len.clamp(max=int(verify_num_draft_tokens) - 1)
         if simulate_bonus_sampling_info is not None:
             assert target_logits is not None and simulated_bonus_seed is not None
             bonus = sample_simulated_bonus(
@@ -1316,12 +1363,17 @@ def build_block_accept(
         cap_trim_lens=cap_trim_lens,
         prefix_lens=prefix_lens,
     )
+    # Out tokens are the verify window's rows: the first (verify - 1) draft
+    # tokens with the bonus at the accepted length. The draft block may propose
+    # more than the verify window scores (--speculative-dspark-verify-tokens),
+    # so copy only the verified prefix of it.
+    out_draft_len = int(verify_num_draft_tokens) - 1
     out_tokens = BuildOutTokens.execute(
-        draft_tokens=draft_tokens,
+        draft_tokens=draft_tokens[:, :out_draft_len],
         correct_len=correct_len,
         bonus=bonus,
         verify_num_draft_tokens=verify_num_draft_tokens,
-        gamma=gamma,
+        gamma=out_draft_len,
     )
     accept = BlockAccept(
         num_correct_drafts=correct_len,

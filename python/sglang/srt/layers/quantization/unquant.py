@@ -1193,7 +1193,24 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
                 output = output.view(x_shapes[0], x_shapes[1], -1)
             return output
 
-        elif (
+        if (
+            x.is_cuda
+            and x.shape[-1] == layer.weight.shape[1]
+            and x.numel() == layer.weight.shape[1]
+        ):
+            # S3: single-token decode is a memory-bound GEMV; the generic cuBLAS
+            # kernel only reaches 410-540 GB/s on these DSV4.1 shapes. No-op
+            # unless SGLANG_KT_FUSED_GEMV=1 (and m stays 1, dtype stays bf16/fp16).
+            from sglang.kernels.ops.gemm.dsv4_m1_gemv import try_gemv
+
+            # `layer` carries the whitelist identity: only the six microbenchmarked
+            # projections (self_attn.{wqkv_a,wq_a,wkv,wq_b,wo_b},
+            # mlp.shared_experts.gate_up_proj, lm_head) may take the fused path.
+            fused = try_gemv(x, layer.weight, bias, module=layer)
+            if fused is not None:
+                return fused
+
+        if (
             _use_aiter
             and x.is_cuda
             and not _skip_aiter_unquant

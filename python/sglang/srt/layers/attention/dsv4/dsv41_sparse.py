@@ -31,9 +31,33 @@ from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils import is_gfx95_supported
 
 
+_FUSED_DSV41_MIN_SM = 9
+
+
+def _fused_dsv41_capable(capability, gfx950: bool = False) -> bool:
+    """Whether the fused DSV4.1 Triton kernels can compile on this device.
+
+    Their compressed-KV scale uses ``tl.float8e4nv``; Triton only lowers that
+    on Ada/Hopper (SM89+) and gfx950. Pre-Ada CUDA (A6000/SM86) keeps the torch
+    forms, which use PyTorch's software E4M3 conversion.
+    """
+    if gfx950:
+        return True
+    if capability is None:
+        return False
+    # (8, 9) is Ada SM89: fp8e4nv exists even though the major version is 8.
+    return capability >= (8, 9)
+
+
 def _fused_dsv41_kernels(x: torch.Tensor) -> bool:
     # validated on CUDA and gfx950; other ROCm GPUs keep the torch forms
-    return x.is_cuda and (torch.version.cuda is not None or is_gfx95_supported())
+    if not x.is_cuda:
+        return False
+    if is_gfx95_supported():
+        return True
+    if torch.version.cuda is None:
+        return False
+    return _fused_dsv41_capable(torch.cuda.get_device_capability(x.device))
 
 
 def _rope_fq4(x, freqs, rope_dim, *, compressed_kv=False, positions=None):

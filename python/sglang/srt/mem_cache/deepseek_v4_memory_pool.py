@@ -148,10 +148,27 @@ def is_dspark_spec() -> bool:
     )
 
 
+def dspark_draft_kv_bf16_enabled() -> bool:
+    """Prototype: the DSpark draft keeps its SWA KV in an all-BF16 per-request ring
+    (1024 B/token: 512 bf16 latent values), instead of the target's packed FP8 V4
+    rows. Default off; the SM86 Triton sparse-MLA dispatch reads this layout."""
+    return envs.SGLANG_DSPARK_DRAFT_KV_BF16.get()
+
+
+def dspark_draft_kv_ring_enabled() -> bool:
+    """Control arm for the BF16 draft ring: same per-request ring addressing, but
+    keep the pool's normal packed FP8 rows. Default off."""
+    return envs.SGLANG_DSPARK_DRAFT_KV_RING.get()
+
+
 def uses_draft_swa_ring() -> bool:
     """Whether the DSpark draft keeps its SWA KV in a per-request ring, so no SWA
     state is tree-owned under encoder replay. HIP unified_kv keeps the draft SWA in
-    its own (slot, position) ring instead."""
+    its own (slot, position) ring instead. The SGLANG_DSPARK_DRAFT_KV_BF16 and
+    SGLANG_DSPARK_DRAFT_KV_RING prototypes force the ring on non-HIP even without
+    encoder replay."""
+    if dspark_draft_kv_bf16_enabled() or dspark_draft_kv_ring_enabled():
+        return not _is_hip
     if not get_exec().features.enable_encoder_swa_bounded_replay:
         return False
     if _is_hip:
@@ -211,7 +228,17 @@ def resolve_compressed_kv_layout(
         if option == "auto":
             option = None
     if kv_layout is KVLayout.V4:
-        assert option in (None, "fp8"), "the V4 main cache only pairs with V4 caches"
+        if option == "fp4" and compress_ratio in (1, 2):
+            # SM86 path: the official 288 B compressed rows (E2M1 codes with one
+            # E4M3 scale per 16 channels, bit-lossless for these latents) next to
+            # the V4 fp8 SWA cache. Only the ratio-1/2 kv_source latents are in
+            # the official long-term KV budget.
+            return KVLayout.V41_FP4
+        # c4/c128 feed the candidate indexer only, not the long-term KV rows, so
+        # they keep the fp8-packed V4 rows.
+        assert option in (None, "fp8", "fp4"), (
+            "the V4 main cache only pairs with V4 caches"
+        )
         return KVLayout.V4
     assert kv_layout.encoding is KVLayout.V41, f"{kv_layout} is not a main-cache layout"
     use_fp4 = option == "fp4" or (option is None and compress_ratio in (1, 2))
@@ -280,6 +307,7 @@ class DeepSeekV4SingleKVPool(KVCache):
         end_layer: Optional[int] = None,
         kv_layout: Union[str, KVLayout] = KVLayout.V4,
         global_page_size: Optional[int] = None,
+        bf16_rows: bool = False,
     ):
         super().__init__(
             size,
@@ -297,6 +325,15 @@ class DeepSeekV4SingleKVPool(KVCache):
 
         # Paged FlashMLA layout of this pool's pages; see KVLayout.
         self.kv_layout = KVLayout.parse(kv_layout)
+        # Prototype DSpark draft ring: one all-BF16 row per token (512 latent
+        # values, no FP8 scales). The page stride stays a whole number of rows,
+        # so the SM86 Triton sparse-MLA dispatch detects it from the 1024 B row.
+        self.bf16_rows = bool(bf16_rows)
+        if self.bf16_rows:
+            assert self.kv_layout is KVLayout.V4, (
+                "the bf16 draft ring holds the V4 512-dim latent; "
+                f"got kv_layout={self.kv_layout}"
+            )
         self.scale_pad = 1
         self.quantize_block_size = self.kv_layout.tile_size
         # V4 keeps its 64 RoPE dims in bf16; the V4.1 layouts quantize them too.
@@ -326,6 +363,13 @@ class DeepSeekV4SingleKVPool(KVCache):
                 ]
 
     def get_bytes_per_token(self) -> int:
+        if self.bf16_rows:
+            dim_per_token = (self.qk_nope_head_dim + self.qk_rope_head_dim) * 2
+            assert dim_per_token == 1024, (
+                "the bf16 draft ring must hold a 512-dim bf16 latent, "
+                f"got {dim_per_token} B/token"
+            )
+            return dim_per_token
         if self.kv_layout is not KVLayout.V4:
             assert self.qk_nope_head_dim + self.qk_rope_head_dim == 512
             return self.kv_layout.bytes_per_token
@@ -342,6 +386,20 @@ class DeepSeekV4SingleKVPool(KVCache):
         self.kv_cache_total_dim = bytes_per_token
         self.bytes_per_page_padded = self.kv_layout.page_bytes(self.page_size)
 
+        if self.bf16_rows:
+            # No scale bytes and no page padding: page bytes are exactly
+            # page_size * 1024, so token row i lives at byte offset i * 1024.
+            self.bytes_per_page_padded = self.page_size * bytes_per_token
+            assert self.store_dtype == torch.uint8, (
+                "the bf16 draft ring keeps the pool's byte-addressable fp8 "
+                "storage dtype and reinterprets rows as bf16"
+            )
+            return torch.zeros(
+                num_pages,
+                self.bytes_per_page_padded,
+                dtype=self.store_dtype,
+                device=self.device,
+            )
         if self.kv_layout is KVLayout.V4:
             assert bytes_per_token == 448 + 64 * 2 + 8, (
                 "DSV4 KV layout: qk_nope_head_dim FP8 (448) + qk_rope_head_dim BF16 "
@@ -376,6 +434,32 @@ class DeepSeekV4SingleKVPool(KVCache):
             loc=loc,
             nope_fp8_rope_bf16_pack=cache_nope_fp8_rope_bf16_pack,
         )
+
+    def set_bf16_key_buffer_norm_rope(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        kv: torch.Tensor,
+        kv_weight: torch.Tensor,
+        eps: float,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> None:
+        """Norm+RoPE ``kv`` in bf16 and scatter it into the all-bf16 ring rows
+        ``loc`` (negative rows are skipped). Same math as the FP8 writer's
+        norm+RoPE stage, minus the E4M3 quantization."""
+        from sglang.kernels.ops.attention.dsv4 import fused_norm_rope_inplace
+        from sglang.kernels.ops.kvcache.dsv4_unified_kv_store import (
+            scatter_bf16_into_unified,
+        )
+
+        rows = self.kv_buffer[layer_id - self.start_layer]
+        rows = rows.view(torch.bfloat16).view(-1, kv.shape[-1])
+        # fused_norm_rope_inplace is in place; callers pass the kv projection
+        # that the attention forward also sees, so keep their tensor intact.
+        normed = kv.clone()
+        fused_norm_rope_inplace(normed, kv_weight, eps, freqs_cis, positions)
+        scatter_bf16_into_unified(kv=normed, loc=loc, unified_kv=rows)
 
     def set_key_buffer_fused(
         self,
@@ -617,6 +701,26 @@ class DeepSeekV4IndexerPool(KVCache):
         self.index_k_page8 = False
 
         self._create_buffer()
+        if envs.SGLANG_DSV4_INDEXER_AUDIT.get():
+            if self.index_k_with_scale_buffer is not None:
+                total = sum(b.nbytes for b in self.index_k_with_scale_buffer)
+            else:
+                total = sum(
+                    b.nbytes
+                    for b in (*self.index_k_payload_buffer, *self.index_k_scale_buffer)
+                )
+            logger.info(
+                "DSV4 indexer pool audit: layers=%d slots=%d page=%d "
+                "bytes/token=%d page_bytes=%d fp4=%s split_layout=%s total=%.2f MiB",
+                layer_num,
+                size,
+                self.page_size,
+                self.get_bytes_per_token(),
+                self.page_size * self.get_bytes_per_token(),
+                self.use_fp4_indexer,
+                self.uses_aiter_fp4_layout,
+                total / 2.0**20,
+            )
 
     def get_bytes_per_token(self) -> int:
         return get_dsv4_indexer_bytes_per_token(
@@ -1040,6 +1144,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     # object.__new__ stubs (disagg wire test) skip __init__; False is the env
     # default, so the fp8 PD/HiCache refuses don't AttributeError on them.
     _unified_kv_fp8 = False
+    dspark_draft_bf16 = False
 
     def __init__(
         self,
@@ -1222,6 +1327,16 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self.request_window = None
         self.request_window_memory = None
         self.full_to_swa_index_mapping = None
+        self.swa_req_ring_size: Optional[int] = None
+        # Prototype: the DSpark draft keeps its SWA KV in a per-request ring and,
+        # under SGLANG_DSPARK_DRAFT_KV_BF16, stores each row as an all-bf16
+        # 512-dim latent (1024 B) instead of the packed FP8 V4 row (584 B).
+        self.dspark_draft_bf16 = bool(
+            is_draft_worker
+            and not _is_hip
+            and dspark_draft_kv_bf16_enabled()
+            and is_dspark_spec()
+        )
         # Per req slot, the first position whose draft SWA rows this request
         # wrote: the ring restarts at the cached prefix, and a PD decode receives
         # the prefill's mark as request-row state.
@@ -1230,9 +1345,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         # Under encoder replay the target keeps SWA in a per-request window. A
         # draft without its own ring still reads the target's full-to-SWA mapping,
         # so the target then keeps its paged SWA allocator.
-        self.needs_paged_swa_allocator = not encoder_replay or (
-            not uses_draft_swa_ring() and get_spec().speculative_algorithm is not None
-        )
+        if is_draft_worker:
+            self.needs_paged_swa_allocator = not uses_draft_swa_ring()
+        else:
+            self.needs_paged_swa_allocator = not encoder_replay or (
+                not uses_draft_swa_ring()
+                and get_spec().speculative_algorithm is not None
+            )
         if encoder_replay and not is_draft_worker:
             from sglang.srt.mem_cache.dsv41_request_window import (
                 RequestWindowSpec,
@@ -1265,7 +1384,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 enable_memory_saver=enable_memory_saver,
             )
             self.request_window = self.request_window_memory.view
-        elif uses_draft_swa_ring():
+        elif uses_draft_swa_ring() and is_draft_worker:
             # The DSpark draft writes SWA rows only from target hidden states, never
             # while attending, so it addresses its ring directly with no workspace.
             self.unified_kv_pool = None
@@ -1282,6 +1401,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 global_page_size=swa_page_size,
                 kv_layout=self._window_kv_layout(),
                 cls=kv_pool_cls,
+                bf16_rows=self.dspark_draft_bf16,
             )
         elif self._unified_kv:
             assert self.kv_layout is KVLayout.V4, (
@@ -1328,6 +1448,25 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 kv_layout=self._window_kv_layout(),
                 cls=kv_pool_cls,
             )
+
+        if self.swa_req_ring_size is not None and is_draft_worker and is_dspark_spec():
+            logger.info(
+                "DSpark draft SWA ring: rows=%s ring_size=%d slots=%d layers=%d "
+                "(%s)",
+                "bf16-1024B" if self.dspark_draft_bf16 else "packed-fp8-584B",
+                self.swa_req_ring_size,
+                self.num_req_slots,
+                stage_layer_num,
+                "SGLANG_DSPARK_DRAFT_KV_BF16"
+                if self.dspark_draft_bf16
+                else "SGLANG_DSPARK_DRAFT_KV_RING/encoder-replay",
+            )
+        if self.dspark_draft_bf16 and self.swa_req_ring_size is None:
+            logger.warning(
+                "SGLANG_DSPARK_DRAFT_KV_BF16 is set but the draft SWA pool is not "
+                "a per-request ring; keeping the packed FP8 rows."
+            )
+            self.dspark_draft_bf16 = False
 
         if (
             is_draft_worker
@@ -1876,6 +2015,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         global_page_size: int,
         cls: type = DeepSeekV4SingleKVPool,
         kv_layout: KVLayout = KVLayout.V4,
+        bf16_rows: bool = False,
     ) -> DeepSeekV4SingleKVPool:
         """Build a full / SWA / c4 / c128 single-KV pool. ``global_page_size``
         is the model-wide logical page size. CUDA pools use it to reserve enough
@@ -1893,6 +2033,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             enable_memory_saver,
             global_page_size=global_page_size,
             kv_layout=kv_layout,
+            bf16_rows=bf16_rows,
         )
 
     def _window_kv_layout(self) -> KVLayout:
@@ -2259,6 +2400,10 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def get_swa_key_bytes_per_token(self) -> int:
         """Last dim of the ``(pages, page_size, 1, bytes)`` view the attention
         kernel detects the SWA cache's format from."""
+        if self.dspark_draft_bf16:
+            # 1024 B rows: the SM86 sparse-MLA dispatch selects its all-bf16
+            # kernels from this width.
+            return self.swa_kv_pool.get_bytes_per_token()
         if self.uniform_fp8:
             # The trtllm uniform-FP8 pool has no paged FlashMLA layout: 512 B/token.
             return self.swa_kv_pool.kv_cache_total_dim
@@ -2415,6 +2560,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         swa_loc: torch.Tensor,
         cache_k: torch.Tensor,
     ) -> None:
+        if self.dspark_draft_bf16:
+            raise RuntimeError(
+                "the bf16 DSpark draft ring only accepts norm+RoPE'd rows "
+                "(set_swa_key_buffer_radix_fused_norm_rope); a packed fp8 row "
+                "writer must not target it"
+            )
         return fused_store_cache(
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
@@ -2436,6 +2587,19 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         q: Optional[torch.Tensor] = None,
     ) -> None:
         """q ([B, H, head_dim]): rope its query heads in the same launch."""
+        if self.dspark_draft_bf16:
+            assert q is None, "the bf16 draft ring store does not fuse query RoPE"
+            assert self.swa_kv_pool is not None
+            self.swa_kv_pool.set_bf16_key_buffer_norm_rope(
+                self._swa_local_layer_id(layer_id),
+                swa_loc,
+                kv,
+                kv_weight,
+                eps,
+                freqs_cis,
+                positions,
+            )
+            return
         if self.uniform_fp8:
             assert q is None, "uniform FP8 store does not fuse query RoPE"
             fused_k_norm_rope_uniform_fp8(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,6 +23,10 @@ from sglang.kernels.ops.attention.dsv4 import (
     plan_topk_v2,
     topk_transform_paged_aot,
     topk_transform_paged_v2,
+)
+from sglang.kernels.ops.attention.dsv4.fp4_indexer import (
+    INDEX_K_SLOT_BYTES,
+    fp4_index_logits_decode,
 )
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     FP4RowgroupDecodeWorkspace,
@@ -92,6 +97,60 @@ def _cached_arange(
     return buffers[-1][:n]
 
 
+def flatten_paged_mqa_logits_rows(
+    q_fp8: torch.Tensor,
+    weight: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """One row per query token for the vectorized paged MQA logits.
+
+    Decode scores one row per request: ``q_fp8`` ``[rows, 1, heads, dim]``,
+    ``weight`` ``[rows, heads]``, ``seq_lens`` ``[rows]`` and ``page_table``
+    ``[rows, pages]``.  Speculative verify scores ``next_n`` query rows per
+    request and may pass either that same per-row layout, or the grouped one
+    DeepGEMM takes: ``seq_lens`` ``[reqs, next_n]`` with per-request weights
+    ``[reqs, heads]`` / page table ``[reqs, pages]``.  The grouped tensors are
+    repeated per draft token here, so every consumer below sees one row per
+    query token.  ``repeat_interleave`` only reads shapes (no host sync), so
+    this stays CUDA-graph capturable.
+    """
+    if seq_lens.dim() == 2:
+        tensor_rows = seq_lens.shape[0] * seq_lens.shape[1]
+        seq_lens = seq_lens.reshape(tensor_rows)
+    else:
+        seq_lens = seq_lens.reshape(-1)
+    num_rows = seq_lens.shape[0]
+
+    query_rows = q_fp8.shape[0] * q_fp8.shape[1] if q_fp8.dim() == 4 else q_fp8.shape[0]
+    assert query_rows == num_rows, (
+        f"{query_rows} query rows do not match {num_rows} per-row sequence lengths"
+    )
+    if q_fp8.dim() == 4:
+        q_fp8 = q_fp8.reshape(num_rows, 1, q_fp8.shape[-2], q_fp8.shape[-1])
+    else:
+        q_fp8 = q_fp8.unsqueeze(1)
+
+    if weight.dim() == 3:
+        weight = weight.reshape(num_rows, weight.shape[-1])
+    if weight.shape[0] != num_rows:
+        assert num_rows % weight.shape[0] == 0, (
+            f"{weight.shape[0]} weight rows do not tile {num_rows} query rows"
+        )
+        weight = weight.repeat_interleave(num_rows // weight.shape[0], dim=0)
+
+    if page_table.shape[0] != num_rows:
+        assert num_rows % page_table.shape[0] == 0, (
+            f"{page_table.shape[0]} page-table rows do not tile {num_rows} "
+            "query rows"
+        )
+        page_table = page_table.repeat_interleave(
+            num_rows // page_table.shape[0], dim=0
+        )
+
+    return q_fp8, weight, seq_lens, page_table
+
+
 def fp8_paged_mqa_logits_torch(
     q_fp8: torch.Tensor,
     kvcache_fp8: torch.Tensor,
@@ -102,8 +161,16 @@ def fp8_paged_mqa_logits_torch(
     max_seq_len: int,
     clean_logits: bool = True,
 ) -> torch.Tensor:
-    """Vectorized implementation compatible with CUDA graph capture."""
+    """Vectorized implementation compatible with CUDA graph capture.
+
+    ``seq_lens`` may be per row (``[rows]`` / ``[rows, 1]``, decode) or per
+    request with the draft tokens grouped (``[reqs, next_n]``, speculative
+    verify); see :func:`flatten_paged_mqa_logits_rows`.
+    """
     _ = deep_gemm_metadata
+    q_fp8, weight, seq_lens, page_table = flatten_paged_mqa_logits_rows(
+        q_fp8, weight, seq_lens, page_table
+    )
     batch_size, _, num_heads, head_dim = q_fp8.shape
     block_size = kvcache_fp8.shape[1]
 
@@ -152,6 +219,110 @@ def fp8_paged_mqa_logits_torch(
         scores = scores[:, :max_seq_len]
 
     return scores
+
+
+@functools.lru_cache(maxsize=1)
+def fp4_index_logits_backend_available() -> bool:
+    """Whether DeepGEMM's FP4 paged MQA logits kernel can run here.
+
+    It needs SM100/SM120 (the only archs the FP4 indexer is validated on) and a
+    DeepGEMM build exporting ``fp8_fp4_paged_mqa_logits``. SM86 takes the
+    Triton/torch fallback below instead.
+    """
+    if not is_cuda() or is_hip():
+        return False
+    if not (get_platform().is_sm100 or get_platform().is_sm120):
+        return False
+    try:
+        import deep_gemm
+    except ImportError:
+        return False
+    return hasattr(deep_gemm, "fp8_fp4_paged_mqa_logits")
+
+
+def dequant_fp4_index_q(
+    q_fp4: torch.Tensor, q_sf: torch.Tensor
+) -> torch.Tensor:
+    """Unpack the FP4 index query to bf16.
+
+    ``q_fp4`` is ``[rows, 1, heads, 64]`` int8 (two E2M1 codes per byte, even
+    channel in the low nibble) and ``q_sf`` ``[rows, 1, heads]`` int32 holding
+    four UE8M0 exponents, one per 32 channels. Both dequantize exactly: every
+    E2M1 value times a power-of-two scale is a bf16.
+    """
+    from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+
+    if q_fp4.dim() == 4:
+        q_fp4 = q_fp4.squeeze(1)
+        q_sf = q_sf.squeeze(1)
+    u = q_fp4.contiguous().view(torch.uint8)
+    codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)
+    vals = DSV4_DEQUANT_FP4_TABLE.to(u.device)[codes.long()].flatten(-2)
+    # One int32 per (row, head) holds four UE8M0 exponent bytes.
+    exps = q_sf.contiguous().view(torch.uint8).reshape(*q_sf.shape, 4)
+    scales = torch.exp2(exps.to(torch.int32).float() - 127.0).repeat_interleave(
+        32, dim=-1
+    )
+    return (vals * scales).to(torch.bfloat16)
+
+
+def fp4_paged_mqa_logits_torch(
+    q: Tuple[torch.Tensor, torch.Tensor],
+    kvcache: torch.Tensor,
+    weight: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_table: torch.Tensor,
+    deep_gemm_metadata: Any,
+    max_seq_len: int,
+    clean_logits: bool = False,
+) -> torch.Tensor:
+    """Paged FP4 indexer logits without DeepGEMM (SM86 fallback).
+
+    Same contract as the DeepGEMM entry point: packed E2M1 Q/K, one UE8M0
+    scale per 32 channels, ``[rows, max_seq_len]`` fp32 scores, ``-inf`` past
+    each row's ``seq_lens``. The scoring kernel is the Triton one the V4.1
+    indexer already uses on this device; only the page-table expansion is new.
+    """
+    _ = deep_gemm_metadata, clean_logits
+    q_fp4, q_sf = q
+    table = kvcache if kvcache.dim() == 2 else kvcache.reshape(kvcache.shape[0], -1)
+    assert table.dtype == torch.uint8
+    page_size = table.shape[1] // INDEX_K_SLOT_BYTES
+    assert page_size * INDEX_K_SLOT_BYTES == table.shape[1]
+    rows = q_fp4.shape[0]
+    if seq_lens.dim() == 2:
+        seq_lens = seq_lens.reshape(-1)
+    assert seq_lens.shape[0] == rows
+    lens = seq_lens.to(torch.int64).reshape(-1)
+    q_bf16 = dequant_fp4_index_q(q_fp4, q_sf)
+    weight = weight.reshape(rows, -1)
+    assert weight.shape[1] == q_bf16.shape[1]
+    pages_needed = (max_seq_len + page_size - 1) // page_size
+    assert page_table.shape[1] >= pages_needed, (
+        f"index page table has {page_table.shape[1]} pages, needs {pages_needed} "
+        f"for max_seq_len={max_seq_len}"
+    )
+    out = torch.empty((rows, max_seq_len), dtype=torch.float32, device=table.device)
+    if rows == 0 or max_seq_len == 0:
+        return out
+    # Bound slots (int64) + logits (fp32) to ~1/2 GiB of transients.
+    chunk = max(1, min(rows, (1 << 29) // max(1, 12 * max_seq_len)))
+    pages = page_table[:, :pages_needed].to(torch.int64)
+    offs = torch.arange(page_size, device=table.device, dtype=torch.int64)
+    for start in range(0, rows, chunk):
+        stop = min(start + chunk, rows)
+        slots = (
+            pages[start:stop].unsqueeze(-1) * page_size + offs
+        ).reshape(stop - start, pages_needed * page_size)[:, :max_seq_len]
+        out[start:stop] = fp4_index_logits_decode(
+            q_bf16[start:stop],
+            weight[start:stop],
+            slots,
+            lens[start:stop],
+            table,
+            page_size,
+        )
+    return out
 
 
 def _aiter_fp8_paged_mqa_logits(
@@ -206,6 +377,9 @@ def fp8_paged_mqa_logits_torch_sm120(
 ) -> torch.Tensor:
     """CUDA-graph-compatible FP8 paged MQA logits for SM120 (vectorized, no .item())."""
     _ = deep_gemm_metadata
+    q_fp8, weight, seq_lens, page_table = flatten_paged_mqa_logits_rows(
+        q_fp8, weight, seq_lens, page_table
+    )
     batch_size, _, num_heads, head_dim = q_fp8.shape
     block_size = kvcache_fp8.shape[1]
     device = q_fp8.device
@@ -236,8 +410,6 @@ def fp8_paged_mqa_logits_torch_sm120(
     assert q_fp8.shape == (batch_size, 1, num_heads, head_dim)
     assert kvcache_fp8.shape[1:] == (block_size, 1, head_dim + 4)
     assert weight.shape == (batch_size, num_heads)
-    if seq_lens.dim() > 1:
-        seq_lens = seq_lens.squeeze(-1)
     assert seq_lens.shape == (batch_size,)
     assert page_table.shape[0] == batch_size
     assert clean_logits == False
@@ -796,11 +968,18 @@ class C4IndexerBackendMixin:
         else:
             assert len(weights.shape) == 3
             weights = weights.squeeze(2)
+        use_fp4_torch_fallback = False
         if use_fp4_indexer and not use_aiter_fp4:
             weights = weights.float()
             if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
                 raise RuntimeError("DeepSeek V4 FP4 indexer requires DeepGEMM indexer.")
-            from deep_gemm import fp8_fp4_paged_mqa_logits as fn
+            if fp4_index_logits_backend_available():
+                from deep_gemm import fp8_fp4_paged_mqa_logits as fn
+            else:
+                # SM86 (SGLANG_DSV4_SM86_FP4_INDEXER): no DeepGEMM FP4 logits
+                # kernel, score with the Triton FP4 kernel instead.
+                fn = fp4_paged_mqa_logits_torch
+                use_fp4_torch_fallback = True
         elif use_aiter_fp4:
             fn = None
         elif envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
@@ -847,7 +1026,7 @@ class C4IndexerBackendMixin:
         _use_aiter = is_hip() and not use_fp4_indexer
         _use_torch_fn = (
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get() and not use_fp4_indexer
-        )
+        ) or use_fp4_torch_fallback
         if (
             _c4sl.dim() == 1
             and not _use_tilelang
@@ -1028,6 +1207,19 @@ class C4IndexerBackendMixin:
                 metadata: torch.Tensor,
                 topk_plan: Optional[torch.Tensor] = None,
             ) -> None:
+                if metadata is None:
+                    # The torch indexer takes no schedule; every other ``fn``
+                    # below is a DeepGEMM kernel that dereferences it.
+                    assert (
+                        _use_torch_fn
+                        or _use_tilelang
+                        or _use_aiter
+                        or use_fp4_torch_fallback
+                        or is_xpu()
+                    ), (
+                        "paged MQA logits needs DeepGEMM schedule metadata for "
+                        f"{fn!r}"
+                    )
                 row_q = (q[0][rows], q[1][rows]) if isinstance(q, tuple) else q[rows]
                 logits = fn(
                     row_q,

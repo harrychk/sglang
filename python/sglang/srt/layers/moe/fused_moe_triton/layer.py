@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.kt_ep_wrapper import (
     KTEPWrapperMethod,
     create_kt_config_from_server_args,
 )
+from sglang.srt.layers.moe.quant_method_registry import maybe_wrap_moe_quant_method
 from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
@@ -620,28 +621,29 @@ class FusedMoE(torch.nn.Module):
                 f"Host-backed experts (rank={self.moe_ep_rank}, layer={layer_id}) "
                 f"cannot be combined with --moe-a2a-backend {a2a_backend.value!r}."
             )
-        if kt_config is not None:
-            if self.quant_method is not None:
-                gpu_method = self.quant_method
-            elif quant_config is not None:
-                gpu_method = quant_config.get_quant_method(self, prefix)
-            else:
-                gpu_method = UnquantizedFusedMoEMethod()
-            self.quant_method = KTEPWrapperMethod(gpu_method, kt_config)
-        else:
-            if self.quant_method is None and quant_config is not None:
-                self.quant_method = quant_config.get_quant_method(self, prefix)
-            if self.quant_method is None:
-                self.quant_method = UnquantizedFusedMoEMethod(
-                    self.use_flashinfer_trtllm_moe,
-                    self.use_deep_gemm,
-                )
-            if get_exec().moe.enable_paged_experts:
-                from sglang.srt.layers.moe.paged_experts import make_for_layer
 
-                self.quant_method = make_for_layer(
-                    layer=self, base_method=self.quant_method
-                )
+        # Phase 1: pick the base GPU method exactly like the un-wrapped path does. An
+        # explicit quant_method argument wins, then the quantization config, then the
+        # unquantized method; paged experts wrap whatever was selected.
+        if self.quant_method is None and quant_config is not None:
+            self.quant_method = quant_config.get_quant_method(self, prefix)
+        if self.quant_method is None:
+            self.quant_method = UnquantizedFusedMoEMethod(
+                self.use_flashinfer_trtllm_moe,
+                self.use_deep_gemm,
+            )
+        if get_exec().moe.enable_paged_experts:
+            from sglang.srt.layers.moe.paged_experts import make_for_layer
+
+            self.quant_method = make_for_layer(
+                layer=self, base_method=self.quant_method
+            )
+        gpu_method = self.quant_method
+
+        # Phase 2: plugin slot. Wrappers registered at import time (e.g. kt_ep) chain-wrap
+        # the selected method in priority order; with no matching wrapper this returns
+        # gpu_method itself, so the method object is unchanged.
+        self.quant_method = maybe_wrap_moe_quant_method(self, gpu_method, server_args)
         # flashinfer_trtllm pads intermediate_size to a multiple of 128 here, except
         # NVFP4 which aligns it in create_weights
         if (
@@ -1414,6 +1416,9 @@ class FusedMoE(torch.nn.Module):
                 expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
                 if expert_id == -1:
                     return
+            expert_id = self._kt_expert_weight_destination(expert_id)
+            if expert_id is None:
+                return
             yield expert_id
             return
 
@@ -1453,11 +1458,48 @@ class FusedMoE(torch.nn.Module):
                 expert_id = self._map_global_expert_id_to_local_expert_id(expert_id)
                 if expert_id < 0 or expert_id >= self.num_local_experts:
                     continue
-            if isinstance(self.quant_method, KTEPWrapperMethod):
-                if self.quant_method.num_gpu_experts != -1:
-                    if expert_id >= self.quant_method.num_gpu_experts:
-                        continue
+            expert_id = self._kt_expert_weight_destination(expert_id)
+            if expert_id is None:
+                continue
             yield expert_id
+
+    def _kt_expert_weight_destination(self, expert_id: int) -> Optional[int]:
+        """Map a resolved expert id to its KT GPU-parameter slot.
+
+        Returns ``None`` when the expert is CPU-owned (so no GPU parameter
+        should be written), otherwise the local expert id, possibly remapped to
+        the dense GPU slot (``logical_to_gpu_index``). Without a KT wrapper this
+        is an identity mapping, so non-KT weight loading is unchanged.
+        """
+        if not isinstance(self.quant_method, KTEPWrapperMethod):
+            return expert_id
+        kt_method = self.quant_method
+        if kt_method.num_gpu_experts == -1:
+            return expert_id
+        # The kt mask decides placement: CPU experts are not loaded into the
+        # GPU params, and a GPU expert is written to its *slot* (gpu_index), not
+        # to its logical id. The latter matters for non-contiguous placements
+        # (--kt-expert-placement-strategy frequency / random): the old
+        # `expert_id >= num_gpu_experts` check only worked because the default
+        # uniform mask is the contiguous prefix 0..N-1. Ported from the
+        # kt-sglang fork's fused_moe layer.
+        mask = kt_method.gpu_experts_mask
+        if len(mask) != self.num_local_experts:
+            # Expert-parallel shard: the mask is indexed by global logical id
+            # while `expert_id` is this rank's local id. Static hybrid placement
+            # is defined for the unsharded (TP1) layout only; keep the old
+            # prefix behaviour otherwise instead of mis-indexing the mask.
+            if expert_id >= kt_method.num_gpu_experts:
+                return None
+            return expert_id
+        if expert_id < 0 or expert_id >= len(mask):
+            return None
+        if not bool(mask[expert_id]):
+            return None
+        mapped_expert_id = int(kt_method.logical_to_gpu_index[expert_id].item())
+        if mapped_expert_id < 0:
+            return None
+        return mapped_expert_id
 
     def _load_gguf_weight(
         self,

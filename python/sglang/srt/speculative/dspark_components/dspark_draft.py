@@ -6,6 +6,15 @@ from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
 import torch
+import os
+import sys
+
+_DSPARK_DEBUG = os.environ.get("SGLANG_DEBUG_DSPARK", "0") == "1"
+
+
+def _dbg(msg: str) -> None:
+    if _DSPARK_DEBUG:
+        print(f"[dspark-dbg] {msg}", file=sys.stderr, flush=True)
 
 from sglang.kernels.ops.speculative.dspark.draft_params import (
     resolve_draft_params_by_slot_triton,
@@ -568,6 +577,7 @@ class DraftBlockProposer:
             else target_model.get_input_embeddings()
         )
         draft_sampler = self._draft_sampler
+        _dbg("draft _run_forward start")
         fwd = self._run_forward(
             batch=batch,
             draft_input=draft_input,
@@ -579,6 +589,7 @@ class DraftBlockProposer:
             anchor_prepared=anchor_prepared,
             before_forward=before_forward,
         )
+        _dbg("draft _run_forward done")
         draft_block_ids = fwd.draft_block_ids
 
         confidence = confidence_raw = acceptance_features = verify_ids = None
@@ -618,6 +629,7 @@ class DraftBlockProposer:
                     fwd.raw_hidden
                 )
                 base_logits = base_logits.view(bs, self.gamma, -1)
+            _dbg("draft sample start")
             draft_block = sample_draft_block(
                 base_logits=base_logits,
                 anchor_tokens=draft_block_ids[:, 0],
@@ -630,6 +642,7 @@ class DraftBlockProposer:
                 greedy_draft=self._greedy_draft,
                 sharded_accept=self._sharded_accept,
             )
+            _dbg("draft sample done")
             if self._acceptance_estimator is not None:
                 acceptance_features, confidence = self._acceptance_estimator.predict(
                     logits=draft_block.corrected_logits,
@@ -795,8 +808,10 @@ class DraftBlockProposer:
                 ),
                 reqs=batch.reqs,
             )
+        _dbg(f"draft model forward start tokens={draft_num_tokens}")
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(draft_forward_batch)
+        _dbg("draft model forward done")
         # before_forward took runs_graph as whether the graph writes the staging.
         assert before_forward is None or draft_out.can_run_graph == runs_graph
         logits_output = draft_out.logits_output

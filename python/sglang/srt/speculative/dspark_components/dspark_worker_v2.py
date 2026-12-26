@@ -3,6 +3,15 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
+import os
+import sys
+
+_DSPARK_DEBUG = os.environ.get("SGLANG_DEBUG_DSPARK", "0") == "1"
+
+
+def _dbg(msg: str) -> None:
+    if _DSPARK_DEBUG:
+        print(f"[dspark-dbg] {msg}", file=sys.stderr, flush=True)
 
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
@@ -362,18 +371,32 @@ class DSparkWorkerV2(BaseSpecWorker):
         self.draft_model.logits_mup_width_multiplier = getattr(
             target_model_config.hf_text_config, "logits_mup_width_multiplier", None
         )
+        # --speculative-dspark-verify-tokens N narrows the target verify window to
+        # N + 1 rows; the scheduler leaf speculative_num_draft_tokens is that
+        # window. The draft block's own width is gamma, read from the resolved
+        # draft-block leaf -- never from the (possibly narrowed) verify window.
+        verify_tokens = get_spec().speculative_dspark_verify_tokens
         runtime_config = resolve_runtime_config(
             draft_hf_config=self.draft_model_runner.model_config.hf_config,
             speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
             target_vocab_size=int(target_embed_rows),
+            gamma=get_spec().speculative_dspark_block_size,
+            verify_num_draft_tokens=(
+                None if verify_tokens is None else int(verify_tokens) + 1
+            ),
         )
         self.gamma = runtime_config.gamma
         self.verify_num_draft_tokens = runtime_config.verify_num_draft_tokens
         self.sample_from_anchor = bool(self.draft_model.sample_from_anchor)
         self.query_token_num = self.gamma if self.sample_from_anchor else self.gamma + 1
+        # KV window the iteration plans: wide enough for the draft block's query
+        # rows and for the verify rows. Equal to verify_num_draft_tokens when the
+        # whole block is verified (the default, byte-identical path).
+        self._verify_window_num_tokens = max(
+            self.query_token_num, self.verify_num_draft_tokens
+        )
         self.speculative_num_draft_tokens = self.verify_num_draft_tokens
         self._mask_token_id = runtime_config.mask_token_id
-
         parallel = get_parallel()
         self._tp_sync = SpecTpSync(get_dp_tp_group())
         self._split_accept_group = dspark_split_accept_group()
@@ -385,19 +408,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             logger.info(
                 "Initialized DSpark draft runner. attention_backend=%s, model=%s, "
                 "gamma=%s, verify_num_draft_tokens=%s, query_token_num=%s, "
-                "sample_from_anchor=%s, mask_token_id=%s, markov_head=%s",
+                "verify_window_num_tokens=%s, sample_from_anchor=%s, "
+                "mask_token_id=%s, markov_head=%s",
                 bundle.resolved_attention_backend,
                 self.draft_model.__class__.__name__,
                 self.gamma,
                 self.verify_num_draft_tokens,
                 self.query_token_num,
+                self._verify_window_num_tokens,
                 self.sample_from_anchor,
                 self._mask_token_id,
                 type(self.draft_model.markov_head).__name__,
             )
+            if self.verify_num_draft_tokens != self.gamma + 1:
+                logger.info(
+                    "DSpark narrowed verify: draft block gamma=%d (%d query rows, "
+                    "markov chain %d) is proposed, but target verify scores only "
+                    "the first %d drafts (%d rows: %d draft + 1 target row).",
+                    self.gamma,
+                    self.query_token_num,
+                    self.gamma,
+                    self.verify_num_draft_tokens - 1,
+                    self.verify_num_draft_tokens,
+                    self.verify_num_draft_tokens - 1,
+                )
 
         self._block_pos_offsets = build_block_pos_offsets(
-            length=self.verify_num_draft_tokens, device=self.device
+            length=self._verify_window_num_tokens, device=self.device
         )
         # Verify-window positions, cache locs and the draft anchor column in one launch.
         self._prepare_inputs_once = (
@@ -465,6 +502,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             verify_num_draft_tokens=self.verify_num_draft_tokens,
             block_pos_offsets=self._block_pos_offsets,
         )
+        if (
+            self._verify_planner.is_compact_mode
+            and self.verify_num_draft_tokens != self.gamma + 1
+        ):
+            # The compact ragged verify packs and scatters rows by the draft
+            # block's window index; a verify window narrower than the block is
+            # not wired through that mapping yet. Static mode verifies the
+            # uniform N + 1-row window this flag defines.
+            raise ValueError(
+                "DSpark --speculative-dspark-verify-tokens requires "
+                "SGLANG_RAGGED_VERIFY_MODE=static (got compact): the compact "
+                "ragged-verify layout packs the full gamma + 1-row draft window."
+            )
+        if (
+            self.verify_num_draft_tokens != self.gamma + 1
+            and block_accept_estimate_enabled()
+        ):
+            # The block-accept estimator records the full gamma + 1 draft-block
+            # verify window; a narrowed window would trip its row assertion.
+            raise ValueError(
+                "DSpark narrowed verify (--speculative-dspark-verify-tokens) is "
+                "not supported with the block-accept estimator diagnostics "
+                "(SGLANG_DSPARK_BLOCK_ACCEPT_ESTIMATE_PATH or "
+                "SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL > 0): the estimator "
+                "records the full gamma + 1 draft-block window. Disable those "
+                "diagnostics or run without a narrowed verify window."
+            )
         self._simulate_acc_len = float(envs.SGLANG_SIMULATE_ACC_LEN.get())
         # The step's simulated correct-draft count and bonus seed packed contiguously
         # so a single async H2D copy updates both.
@@ -621,6 +685,21 @@ class DSparkWorkerV2(BaseSpecWorker):
                 f"{self._verify_planner.mode_value!r}, simulate_acc_len="
                 f"{self._simulate_acc_len}."
             )
+        if (
+            self._simulate_acc_len > 0
+            and self._simulate_acc_len != 1.0
+            and self.verify_num_draft_tokens != self.gamma + 1
+        ):
+            raise ValueError(
+                "SGLANG_SIMULATE_ACC_LEN>1.0 with DSpark is unsupported with a "
+                "narrowed verify window (--speculative-dspark-verify-tokens): the "
+                "simulated correct length is bounded by the verify window, not the "
+                "full draft block, and the folded/epilogue accept paths assume one "
+                "window width. "
+                "SGLANG_SIMULATE_ACC_LEN=1.0 yields correct_len=0 (commit is the "
+                "bonus token only), which stays within every verify budget and is "
+                "safe in any mode."
+            )
 
         self._verify_executor = self._build_verify_executor(
             target_worker=self.target_worker,
@@ -730,10 +809,15 @@ class DSparkWorkerV2(BaseSpecWorker):
         layout: Optional[RaggedVerifyLayout],
     ) -> None:
         bs = features.shape[0]
+        # The verify window bounds the drafts the target actually grades (equal
+        # to gamma under verify-all; narrowed verify scores only its first rows).
+        max_graded = min(
+            self.gamma, int(self.verify_num_draft_tokens) - 1
+        )
         num_graded_drafts = (
-            torch.full_like(accept.num_correct_drafts, self.gamma)
+            torch.full_like(accept.num_correct_drafts, max_graded)
             if layout is None
-            else torch.clamp(layout.verify_lens[:bs] - 1, max=self.gamma)
+            else torch.clamp(layout.verify_lens[:bs] - 1, max=max_graded)
         )
         self._acceptance_estimator.observe(
             features=features,
@@ -896,6 +980,16 @@ class DSparkWorkerV2(BaseSpecWorker):
         self._draft_sampler_buffers = buffers
 
     def _maybe_build_draft_sampler(self):
+        epilogue = self._verify_epilogue
+        # The sampler writes the draft block's gamma tokens. The epilogue's
+        # draft-token buffer is stride - 1 wide and only matches when the whole
+        # block is verified; a narrowed verify window leaves the sampler its own
+        # gamma-wide buffer (the in-graph accept reads the verify ids instead).
+        sampler_out = (
+            epilogue.draft_tokens_buf
+            if epilogue is not None and epilogue.gamma == self.gamma
+            else None
+        )
         return maybe_build_draft_sampler(
             draft_model=self.draft_model,
             gamma=self.gamma,
@@ -907,11 +1001,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             tp_sync=self._tp_sync,
             sampling_params_table=self.draft_model_runner.sampling_params_pool.table,
             sharded_accept=self._sharded_accept,
-            out=(
-                self._verify_epilogue.draft_tokens_buf
-                if self._verify_epilogue is not None
-                else None
-            ),
+            out=sampler_out,
             buffers=self._draft_sampler_buffers,
             acceptance_estimator=self._acceptance_estimator,
             base_logits_layout=self._proposer.base_logits_layout,
@@ -1232,6 +1322,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         bs = len(batch.seq_lens)
         device = self.device
+        _dbg(f"decode enter bs={bs}")
         prefix_lens = batch.seq_lens
 
         self._observers.begin_step()
@@ -1251,7 +1342,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             batch=batch,
             bs=bs,
             device=device,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
+            # The iteration's KV window: covers the draft block's query rows as
+            # well as the verify rows (equal in the verify-all default). The
+            # target verify later takes its first verify_num_draft_tokens columns.
+            verify_num_draft_tokens=self._verify_window_num_tokens,
             block_pos_offsets=self._block_pos_offsets,
             model_runner=self.model_runner,
             seq_lens_cpu=window_seq_lens_cpu,
@@ -1279,6 +1373,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info = SamplingBatchInfo.greedy(
                     bs, vocab_size=sampling_info.vocab_size, device=device
                 )
+        _dbg("draft propose start")
         with self._draft_context(), self._observers.segment(InfoSegment.DRAFT):
             proposal = self._proposer.propose(
                 batch=batch,
@@ -1290,6 +1385,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 sampling_info=sampling_info,
                 anchor_prepared=anchor_ids is not None,
             )
+        _dbg("draft propose done")
+        # The draft consumed the wide window (its gamma query rows). Target
+        # verify scores only the first verify_num_draft_tokens columns of it;
+        # equal widths return the same object (verify-all stays byte-identical).
+        verify_window = verify_window.narrowed_to(self.verify_num_draft_tokens)
         draft_block_ids = proposal.draft_block_ids
         draft_block = proposal.draft_block
         draft_tokens = draft_block.draft_tokens
@@ -1325,6 +1425,10 @@ class DSparkWorkerV2(BaseSpecWorker):
             self.num_folded_verify_ids_steps += 1
             if self.num_folded_verify_ids_steps == 1:
                 logger.info("Verify ids read from the draft graph output (first step).")
+        # [anchor | drafts] is gamma + 1 wide; a narrowed verify scores only its
+        # first verify_num_draft_tokens columns. Equal widths are a no-op.
+        if verify_ids_2d.shape[1] != self.verify_num_draft_tokens:
+            verify_ids_2d = verify_ids_2d[:, : self.verify_num_draft_tokens].contiguous()
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
             batch, VerifyRows.block(verify_ids_2d, positions=verify_window.positions_2d)
@@ -1361,6 +1465,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     else simulate_bonus_sampling_info.temperatures[:bs]
                 ),
             )
+        _dbg(f"target verify start compact={run_compact}")
         with self._observers.segment(InfoSegment.TARGET_VERIFY):
             if run_compact:
                 target_verify, hidden_strided = self._verify_executor.run_compact(
@@ -1386,6 +1491,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     verify_window=verify_window,
                 )
                 hidden_strided = None
+        _dbg("target verify done")
         logits_output = target_verify.logits_output
         can_run_cuda_graph = target_verify.can_run_cuda_graph
         target_on_shard = self._verify_executor.target_logits_on_shard(
@@ -1449,6 +1555,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             )
         engram_in_graph = (
             folded_accept and not run_compact and epilogue.folds_engram_commit
+        )
+        self._audit_decode_step(
+            batch=batch,
+            verify_window=verify_window,
+            proposal=proposal,
+            draft_block=draft_block,
+            verify_ids_2d=verify_ids_2d,
+            target_logits=logits_output.next_token_logits,
+            hidden_states=logits_output.hidden_states,
+            accept=accept,
+            prefix_lens=prefix_lens,
         )
         # The static verify graph committed the engram history when it folded the accept.
         if not engram_in_graph:
@@ -1553,6 +1670,50 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    def _audit_decode_step(
+        self,
+        *,
+        batch: ScheduleBatch,
+        verify_window,
+        proposal,
+        draft_block,
+        verify_ids_2d: torch.Tensor,
+        target_logits: torch.Tensor,
+        hidden_states,
+        accept,
+        prefix_lens: torch.Tensor,
+    ) -> None:
+        """Env-gated audit dump: draft step logits/tokens, target verify logits
+        and captured target hidden for one decode step (rank 0 only)."""
+        from sglang.srt.speculative.dspark_components import dspark_audit
+
+        if not dspark_audit.enabled() or get_parallel().tp_rank != 0:
+            return
+        step_logits = draft_block.corrected_logits
+        tensors = {
+            "prefix_lens": prefix_lens,
+            "req_pool_indices": batch.req_pool_indices,
+            "verify_ids": verify_ids_2d,
+            "draft_tokens": draft_block.draft_tokens,
+            "verify_positions": verify_window.positions_2d,
+            "verify_cache_loc": verify_window.verify_cache_loc_2d,
+            "target_topk": dspark_audit.topk(target_logits),
+            "target_topk_shape": list(target_logits.shape),
+            # BlockAccept's fields; the legacy dump keys are kept for existing
+            # offline analysis scripts.
+            "correct_len": accept.num_correct_drafts,
+            "commit_lens": accept.accept_lens,
+            "out_tokens": accept.tokens,
+            "num_verify": int(self.verify_num_draft_tokens),
+        }
+        if step_logits is not None:
+            tensors["draft_topk"] = dspark_audit.topk(step_logits)
+            tensors["draft_topk_shape"] = list(step_logits.shape)
+        if hidden_states is not None:
+            tensors["target_hidden"] = hidden_states
+            tensors["target_hidden_shape"] = list(hidden_states.shape)
+        dspark_audit.dump_step(step=int(batch.forward_iter), **tensors)
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

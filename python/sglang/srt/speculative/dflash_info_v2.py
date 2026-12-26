@@ -17,6 +17,7 @@ from sglang.srt.mem_cache.allocation_sizing import (
     spec_decode_headroom_pages,
 )
 from sglang.srt.mem_cache.capacity import tokens_fit
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -200,6 +201,25 @@ class DFlashDraftInputV2(SpecInput):
         allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
             batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
         )
+        if batch.spec_algorithm.is_dspark():
+            # The DSpark draft block writes its own gamma (+1) query rows into the
+            # iteration's KV window even when --speculative-dspark-verify-tokens
+            # narrows the verify window below gamma + 1. The window is gathered
+            # from req_to_token, so the reserve must cover it; with the default
+            # verify-all this is 2 * (gamma + 1) and the floor never binds.
+            draft_gamma = get_spec().speculative_dspark_block_size
+            if draft_gamma:
+                page_size = batch.token_to_kv_pool_allocator.page_size
+                reserve = int(draft_gamma) + 1
+                for i, req in enumerate(batch.reqs):
+                    target = max(
+                        target_lens[i],
+                        (req.kv.kv_committed_len + reserve + page_size - 1)
+                        // page_size
+                        * page_size,
+                    )
+                    num_new_tokens += target - target_lens[i]
+                    target_lens[i] = target
         target_lens, num_new_tokens = _add_prealloc_pages(
             batch, target_lens, num_new_tokens
         )

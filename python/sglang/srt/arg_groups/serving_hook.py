@@ -374,10 +374,21 @@ def handle_environment_variables(server_args: Any):
     if cfg.enable_deepseek_v4_fp4_indexer and not (
         get_platform().is_sm100 or get_platform().is_sm120 or is_gfx95_supported()
     ):
-        raise ValueError(
-            "--enable-deepseek-v4-fp4-indexer requires SM100, SM120, or gfx95 GPUs "
-            "with FP4 indexer support."
-        )
+        if (
+            envs.SGLANG_DSV4_SM86_FP4_INDEXER.get()
+            and get_platform().device_sm == 86
+        ):
+            logger.warning(
+                "SM86 opt-in (SGLANG_DSV4_SM86_FP4_INDEXER=1): the C4 indexer "
+                "stores FP4 rows (68 B/token) and scores them with the Triton "
+                "FP4 logits kernel instead of DeepGEMM's SM100 kernel. The "
+                "DeepSeek-V4.1 ratio-1/2 indexer is FP4 regardless of this flag."
+            )
+        else:
+            raise ValueError(
+                "--enable-deepseek-v4-fp4-indexer requires SM100, SM120, or gfx95 "
+                "GPUs with FP4 indexer support."
+            )
     if cfg.enable_fp4_indexer and not get_platform().is_sm100:
         raise ValueError(
             "--enable-fp4-indexer requires SM100 GPUs with FP4 indexer support."

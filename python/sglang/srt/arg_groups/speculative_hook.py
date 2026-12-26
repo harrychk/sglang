@@ -1084,7 +1084,57 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 gamma,
             )
 
-    if gamma is not None:
+    verify_tokens = cfg.speculative_dspark_verify_tokens
+    if verify_tokens is not None and gamma is None:
+        raise ValueError(
+            "DSpark --speculative-dspark-verify-tokens requires a known draft gamma "
+            "to bound N; set --speculative-dspark-block-size (= gamma)."
+        )
+
+    if gamma is not None and verify_tokens is not None:
+        # Decoupled verify width: gamma stays the draft block (query rows + markov
+        # chain), while speculative_num_draft_tokens becomes the narrowed target
+        # verify window N + 1. Every scheduler-side width (KV reserve, target
+        # verify cuda-graph tier) then follows N + 1, and the DSpark worker reads
+        # gamma back from the resolved --speculative-dspark-block-size leaf.
+        verify_tokens = int(verify_tokens)
+        if not 1 <= verify_tokens <= int(gamma):
+            raise ValueError(
+                "DSpark --speculative-dspark-verify-tokens must satisfy "
+                f"1 <= N <= gamma (gamma={gamma}), got N={verify_tokens}."
+            )
+        verify_window = verify_tokens + 1
+        if (
+            cfg.speculative_num_draft_tokens is not None
+            and int(cfg.speculative_num_draft_tokens) != verify_window
+        ):
+            raise ValueError(
+                "DSpark --speculative-dspark-verify-tokens N sets "
+                f"speculative_num_draft_tokens = N + 1 = {verify_window} (the "
+                "verify window); got conflicting "
+                f"speculative_num_draft_tokens={cfg.speculative_num_draft_tokens}."
+            )
+        declare_resolution(
+            server_args,
+            "_handle_dspark",
+            speculative_num_draft_tokens=verify_window,
+        )
+        # Publish gamma as a first-class resolved leaf: the draft cuda-graph width
+        # (query rows) and the markov chain derive from it, never from the
+        # narrowed verify window.
+        declare_resolution(
+            server_args,
+            "_handle_dspark",
+            speculative_dspark_block_size=int(gamma),
+        )
+        logger.info(
+            "DSpark decoupled verify: draft gamma=%d (block/query rows), "
+            "verify window=%d (%d draft tokens + 1 target row).",
+            gamma,
+            verify_window,
+            verify_tokens,
+        )
+    elif gamma is not None:
         verify_window = int(gamma) + 1
         if (
             cfg.speculative_num_draft_tokens is not None

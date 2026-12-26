@@ -66,6 +66,10 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.layers.attention.dsv4.compressed_kv_probe import (
+    compressed_kv_probe_mode,
+    quantize_compressed_kv,
+)
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -264,8 +268,44 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
     return F.pad(x, pad=(0, target_size - curr_size), mode="constant", value=-1)
 
 
+@functools.lru_cache(maxsize=1)
+def _triton_sparse_mla_path() -> bool:
+    """True when sparse MLA must run on the portable Triton kernels.
+
+    The capability table lives in the dsv4/sm86 dispatch package, imported
+    lazily so this module never pulls in the ``flash_mla`` wheel. SM100 keeps
+    its native FlashMLA/swapab paths and SM120 its FlashInfer entrypoint, so
+    neither takes the fallback.
+    """
+    if _is_xpu or get_platform().is_sm100 or get_platform().is_sm120:
+        return False
+    from sglang.kernels.ops.attention.dsv4.sm86.dispatch import (
+        should_use_triton_fallback,
+    )
+
+    return should_use_triton_fallback()
+
+
+@functools.lru_cache(maxsize=1)
+def _flashmla_metadata_enabled() -> bool:
+    """Whether FlashMLA scheduling metadata exists on this device.
+
+    The Triton fallback (and SM120's FlashInfer path) never reads it, and
+    building it would import the Hopper-only ``flash_mla`` wheel.
+    """
+    return not (_is_xpu or get_platform().is_sm120 or _triton_sparse_mla_path())
+
+
+@functools.lru_cache(maxsize=1)
+def _log_sparse_prefill_off_triton() -> None:
+    logger.info(
+        "SM86 Triton sparse MLA: prefill/extend runs the indexed paged kernel "
+        "(the same call as decode) instead of the dense-KV sparse-prefill path."
+    )
+
+
 def _create_flashmla_metadata():
-    if get_platform().is_sm120 or _is_xpu:
+    if not _flashmla_metadata_enabled():
         return None
     from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
@@ -312,6 +352,8 @@ def _maybe_precompute_flashmla_sched_meta(
     `<<<1, 32>>>` scheduling kernel on the decode critical path;
     `flashmla_sched_meta` produces the same schedule bit for bit, or with
     `schedule="windowed"` an equally balanced one in a fraction of the time."""
+    if not _flashmla_metadata_enabled():
+        return
     if flashmla_metadata is None:
         return
     if getattr(flashmla_metadata, "tile_scheduler_metadata", None) is not None:
@@ -580,6 +622,8 @@ class DSV4AttnMetadata:
         return 128 in self.present_ratios
 
     def get_flashmla_metadata(self, compress_ratio: Literal[0, 1, 2, 4, 128]):
+        if not _flashmla_metadata_enabled():
+            return None
         if compress_ratio == 0:
             return self.c0_flashmla_metadata
         elif compress_ratio == 1:
@@ -1412,17 +1456,26 @@ class DeepseekV4AttnBackend(
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
+        # No flash_mla binary exists for SM86: the portable Triton sparse-MLA
+        # kernels replace the native entrypoint, which stays unbound so the
+        # wheel is never imported there.
+        self._sm86_triton_attn = _triton_sparse_mla_path()
+        self._flash_mla_with_kvcache = None
+        self._flashmla_split_kv_min_topk = None
         if is_cuda():
-            from sglang.kernels.ops.attention import flash_mla_interface
-
             self._swa_interleaved = (
                 self.token_to_kv_pool.get_swa_key_layout().is_interleaved
             )
-            self._flash_mla_with_kvcache = functools.partial(
-                flash_mla_interface.flash_mla_with_kvcache,
-                use_legacy=not self._swa_interleaved,
-            )
-            self._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
+            if not self._sm86_triton_attn:
+                from sglang.kernels.ops.attention import flash_mla_interface
+
+                self._flash_mla_with_kvcache = functools.partial(
+                    flash_mla_interface.flash_mla_with_kvcache,
+                    use_legacy=not self._swa_interleaved,
+                )
+                self._flashmla_split_kv_min_topk = (
+                    flash_mla_interface.SPLIT_KV_MIN_TOPK
+                )
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
@@ -1532,6 +1585,18 @@ class DeepseekV4AttnBackend(
         self.mtp_enabled = self.topk > 0
         self.speculative_num_steps = speculative_num_steps
         self.speculative_num_draft_tokens: int = get_spec().speculative_num_draft_tokens
+        if model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark():
+            # DSpark draft backend: this attribute is the draft block's own
+            # target-verify-shaped width (gamma rows, +1 without an anchor row),
+            # not the target's verify window. --speculative-dspark-verify-tokens
+            # narrows only the target verify window (the scheduler leaf this
+            # otherwise mirrors), while the draft block and the markov chain stay
+            # at gamma; the draft block assert and the draft graph capture both
+            # derive block_size = this - 1. With the verify-all default the two
+            # widthes coincide, so this keeps the historical value.
+            self.speculative_num_draft_tokens = int(
+                model_runner.decode_num_tokens_per_req()
+            ) + 1
         if self.speculative_num_draft_tokens is not None:
             # Allocated eagerly: a lazy buffer first created inside inference_mode
             # would forbid the in-place updates graph capture performs outside it.
@@ -1577,6 +1642,12 @@ class DeepseekV4AttnBackend(
     def glue_draft_metadata(self) -> str:
         # The draft block prep is host-free (host inputs follow from bs, CPU lengths
         # feed only asserts) except in these cases.
+        # NOT host-free when the replay fb view carries no CPU sequence lengths:
+        # init_forward_metadata_dspark_draft_block then falls back to
+        # `seq_lens.tolist()` on a CUDA tensor, which is illegal inside a capture
+        # (pageable D2H). Escape hatch for graph-ON DSpark triage.
+        if envs.SGLANG_DSPARK_NO_DRAFT_METADATA_GLUE.get():
+            return "SGLANG_DSPARK_NO_DRAFT_METADATA_GLUE"
         for bad, why in (
             (not self.is_dspark_draft, "not the DSpark draft runner"),
             (self.needs_cpu_seq_lens, "host sequence lengths"),
@@ -3138,6 +3209,14 @@ class DeepseekV4AttnBackend(
     def _use_sparse_prefill(
         self, forward_batch: ForwardBatch, *, num_qo_tokens: int
     ) -> bool:
+        if self._sm86_triton_attn:
+            # The Triton kernel reads the same paged indices for N tokens, so
+            # prefill/extend takes the decode-style indexed call instead.
+            _log_sparse_prefill_off_triton()
+            return False
+        # Shared with the snapshot hook, so no forward builds the cache after read-done.
+        # The tail stays dense: its window floor lives in swa_page_indices, which
+        # the chunk cache ignores.
 
         cp_active = is_cp_active(forward_batch)
         cp_sparse_prefill = (
@@ -4290,8 +4369,15 @@ class DeepseekV4AttnBackend(
                 layer_id=layer.layer_id, loc=slots, cache_k=latent, freqs_cis=freqs
             )
             return
-        # The fp8 FlashMLA caches requantize the FP4/E4M3 latent into their layout.
-        latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
+        # Env-gated probe, default off: store the target compressed KV on the
+        # official FP4 grid (E2M1 per 16, E4M3 scale) instead of letting the
+        # V4 fp8 row requantize it. See dsv4/compressed_kv_probe.py.
+        if compressed_kv_probe_mode():
+            latent = quantize_compressed_kv(latent, freqs, layer.rope_head_dim)
+        else:
+            # The fp8 FlashMLA caches requantize the FP4/E4M3 latent into their
+            # layout.
+            latent = _rope_fq4(latent, freqs, layer.rope_head_dim, compressed_kv=True)
         pool.set_extra_key_buffer_fused(
             layer_id=layer.layer_id, loc=slots, cache_k=latent
         )
@@ -4836,6 +4922,27 @@ class DeepseekV4AttnBackend(
                     k_cache=swa_k_cache,
                     head_dim_v=self.head_dim_v,
                     softmax_scale=self.softmax_scale,
+                    indices=swa_page_indices,
+                    topk_length=swa_topk_lengths,
+                    attn_sink=attn_sink,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices_in_kvcache=extra_indices,
+                    extra_topk_length=extra_topk_lengths,
+                )[0]
+            elif self._sm86_triton_attn:
+                from sglang.kernels.ops.attention.dsv4.sm86.dispatch import (
+                    flash_mla_with_kvcache_triton,
+                )
+
+                o = flash_mla_with_kvcache_triton(
+                    q=q,
+                    k_cache=swa_k_cache,
+                    head_dim_v=self.head_dim_v,
+                    block_table=None,
+                    cache_seqlens=None,
+                    tile_scheduler_metadata=flashmla_metadata,
+                    softmax_scale=self.softmax_scale,
+                    is_fp8_kvcache=True,
                     indices=swa_page_indices,
                     topk_length=swa_topk_lengths,
                     attn_sink=attn_sink,

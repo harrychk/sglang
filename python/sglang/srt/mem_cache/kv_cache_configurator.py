@@ -483,6 +483,33 @@ def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) ->
     return dcp_size // execution_width
 
 
+def _kt_mxfp4_layerwise_reservation_gb() -> float:
+    """VRAM to keep for the kt MXFP4 layerwise-prefill slot manager.
+
+    Returns 0 for every non-kt / non-MXFP4 / threshold-0 run, and whenever the
+    manager's eligibility checks fail (e.g. a marlin backend whose runtime
+    layer has no raw weights), so it never changes unrelated memory budgets.
+    """
+    try:
+        moe = get_exec().moe
+        if (moe.kt_method or "").upper() != "MXFP4":
+            return 0.0
+        if int(moe.kt_gpu_prefill_token_threshold or 0) <= 0:
+            return 0.0
+        from sglang.srt.layers.moe.kt_ep_wrapper import (
+            get_mxfp4_layerwise_prefill_reservation_bytes,
+        )
+
+        return get_mxfp4_layerwise_prefill_reservation_bytes() / (1 << 30)
+    except Exception:
+        logger.warning(
+            "kt MXFP4 layerwise-prefill VRAM reservation unavailable; "
+            "continuing without it",
+            exc_info=True,
+        )
+        return 0.0
+
+
 @dataclass(slots=True, kw_only=True)
 class KVCacheConfigurator:
     device: str
@@ -3988,7 +4015,18 @@ class KVCacheConfigurator:
             is_multimodal=self.model_config.is_multimodal,
             mm_feature_transport=get_mm().mm_feature_transport,
         )
-        rest_memory = available_gpu_memory - slack_gb - mm_reservation_gb
+        # kt MXFP4 layerwise GPU prefill allocates two full-expert-layer slots
+        # lazily on the first threshold-qualified request, after this pool has
+        # been sized. Reserve their capacity now (fork parity: the fork's
+        # `init_memory_pool` subtracted the same number) so the KV pool cannot
+        # consume the VRAM the manager needs.
+        kt_mxfp4_reservation_gb = _kt_mxfp4_layerwise_reservation_gb()
+        rest_memory = (
+            available_gpu_memory
+            - slack_gb
+            - mm_reservation_gb
+            - kt_mxfp4_reservation_gb
+        )
         if self.mambaish_config is not None and not get_memory().enable_unified_memory:
             rest_memory = self._handle_max_mamba_cache(rest_memory)
             # The KV pool is backed after capture; keep the slack in its bound.
@@ -4005,6 +4043,7 @@ class KVCacheConfigurator:
             # room for them as well as for the weights.
             reserved_gb = (
                 mm_reservation_gb
+                + kt_mxfp4_reservation_gb
                 + draft_kv_ring_gb
                 + hyv4_dfly_buffer_gb
                 + hy4_flash_indexpool_gb
@@ -4022,8 +4061,8 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations, the draft KV ring, and "
-                f"DFLY buffers). "
+                f"reserved for multimodal allocations, the kt MXFP4 layerwise "
+                f"slots, the draft KV ring, and DFLY buffers). "
                 f"If using speculative decoding, draft weights are now counted."
             )
 

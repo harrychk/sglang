@@ -1272,6 +1272,20 @@ class ExecMoe(msgspec.Struct):
     kt_method: A[
         str, "[ktransformers parameter] Quantization formats for CPU execution."
     ] = "AMXINT4"
+    kt_draft_method: A[
+        Optional[str],
+        "[ktransformers parameter] Quantization format for DSpark draft MoE layers "
+        "(--speculative-algorithm DSPARK), overriding --kt-method for layers whose "
+        "checkpoint namespace is mtp.N. Native kt-kernel methods only: MXFP4 "
+        "(default for draft layers), AMXFP4 or BF16. AMXGGUF is rejected for "
+        "draft layers because the target GGUF has no mtp.N routed-expert tensors.",
+    ] = None
+    kt_draft_weight_path: A[
+        Optional[str],
+        "[ktransformers parameter] Weight directory for DSpark draft MoE layers, "
+        "overriding --kt-weight-path. Defaults to --model, i.e. the native "
+        "safetensors staging that holds mtp.N.ffn.experts.",
+    ] = None
     kt_cpuinfer: A[
         Optional[int], "[ktransformers parameter] The number of CPUInfer threads."
     ] = None
@@ -1285,6 +1299,43 @@ class ExecMoe(msgspec.Struct):
     kt_max_deferred_experts_per_token: A[
         Optional[int],
         "[ktransformers parameter] Maximum number of experts deferred to CPU per token. All MoE layers except the final one use this value; the final layer always uses 0.",
+    ] = None
+
+    kt_numa_nodes: A[
+        Optional[List[int]],
+        "[ktransformers parameter] Explicit NUMA node ids, one per thread pool. Unset means the number of NUMA nodes.",
+    ] = None
+    kt_gpu_experts_ratio: A[
+        Optional[float],
+        "[ktransformers parameter] Fraction of all experts kept on the GPU; overrides --kt-num-gpu-experts when set.",
+    ] = None
+    kt_gpu_prefill_token_threshold: A[
+        Optional[int],
+        "[ktransformers parameter] Prefill length at or above which a full MoE layer is staged on the GPU (0 disables). Requires GPU-resident experts.",
+    ] = None
+    record_kt_gpu_expert_distribution: A[
+        bool,
+        "[ktransformers parameter] Record the per-forward GPU expert placement for offline analysis.",
+    ] = False
+    kt_cpu_expert_tp: A[
+        str,
+        "[ktransformers parameter] TP>1 CPU-expert layout: 'rank0' keeps all CPU experts on rank 0 (fastest); 'shard' splits each expert's intermediate across TP ranks (tp1-equivalent, memory-balanced).",
+    ] = "rank0"
+    kt_enable_dynamic_expert_update: A[
+        bool,
+        "[ktransformers parameter] Re-place GPU experts from the routing statistics collected during layerwise GPU prefill.",
+    ] = False
+    kt_expert_placement_strategy: A[
+        str,
+        "[ktransformers parameter] Initial GPU expert placement: uniform, frequency, front-loading or random.",
+    ] = "uniform"
+    kt_lora_path: A[
+        Optional[str],
+        "[ktransformers parameter] Deprecated alias of --kt-expert-lora-path.",
+    ] = None
+    kt_expert_lora_path: A[
+        Optional[str],
+        "[ktransformers parameter] PEFT adapter served by the kt-kernel SFT CPU expert path.",
     ] = None
 
 

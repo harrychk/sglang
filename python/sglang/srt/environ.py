@@ -673,6 +673,20 @@ class Envs:
     # captured batch, into fresh fp32 memory that the KV pool sizing does not count).
     # Off at startup, with a rank-0 warning, where every step would take that gather.
     SGLANG_INKLING2_DSPARK_SHARDED_VERIFY = EnvBool(False)
+    # V4.1 runs the pre-mix decoder path, which exposes each layer's attention
+    # input at the top of the loop. Upstream DSpark captures *after* layer i
+    # runs (target hidden = layer output, no +1 offset); this flag moves the
+    # capture to the completed layer state instead of the pre-layer residual.
+    SGLANG_DSPARK_CAPTURE_AFTER_LAYER = EnvBool(False)
+    # Fork diagnostic: force the DSpark draft metadata glue off. The v4 backend
+    # reads this name through os.environ for its disable-reason string; register
+    # it here so startup parses and exports it like every other SGLANG_* knob.
+    SGLANG_DSPARK_NO_DRAFT_METADATA_GLUE = EnvBool(False)
+    # Prototype DSpark draft SWA layout: an all-BF16 per-request ring, or the
+    # same ring over the target's packed FP8 rows (control arm). Both force the
+    # draft ring on non-HIP without encoder replay.
+    SGLANG_DSPARK_DRAFT_KV_BF16 = EnvBool(False)
+    SGLANG_DSPARK_DRAFT_KV_RING = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
@@ -1557,6 +1571,12 @@ class Envs:
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
     SGLANG_OPT_HOPPER_BLOCK_FP8_BF16 = EnvBool(True)
+    # Pre-Hopper SM (SM80-SM89, e.g. A6000) has no E4M3 tensor-core mma and the
+    # Triton bf16-upcast block GEMM is ~7x slower than bf16 cuBLAS. "auto"
+    # dequantizes V4.1 [32,32] block-fp8 dense weights to bf16 once at load on
+    # those GPUs (2x dense-weight memory: ~12.8 GB for V4.1 on a 48 GB card).
+    # "on"/"1" force it, "off"/"0" keep the fp8/Marlin path.
+    SGLANG_MXFP8_DENSE_BF16_DEQUANT = EnvStr("auto")
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)
@@ -2332,6 +2352,10 @@ class Envs:
     # Prefill-graph shapes of at least this many tokens run the tail from the tail
     # graphs in a break (measured crossover 1536-2048 tokens on GB300 TP4).
     SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS = EnvInt(2048)
+    # Cap for one bf16 [rows, heads, lc] torch-indexer score chunk in the
+    # full-top-k prefill path. Transients run ~3x this; lower it on memory-tight
+    # SM86 profiles (e.g. 128 MB) to trade chunk count for OOM headroom.
+    SGLANG_DSV41_TORCH_SCORE_BUDGET_MB = EnvInt(1024)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
@@ -2340,6 +2364,36 @@ class Envs:
     # Compressed-cache layout under "v41": "auto" (fp4 for the fp4-rounded
     # ratio-1 / ratio-2 latents, fp8 for ratios 4 / 128), "fp8" or "fp4" for all.
     SGLANG_DSV4_COMPRESSED_KV_LAYOUT = EnvStr("auto")
+    # SM86 only: run sparse-MLA prefill through the ported fastllm BF16-mma
+    # kernel (kernels/jit/csrc/deepseek_v4/dsv41_sparse_mla.cuh) instead of the
+    # Triton indexed fallback. Decode and every other capability keep their
+    # existing kernel.
+    SGLANG_DSV41_SM86_FASTLLM_MLA = EnvBool(True)
+    SGLANG_DSV41_SM86_FASTLLM_MLA_DECODE = EnvBool(False)
+    # SM86 only: run FP4-compressed-KV prefill through the ported fastllm
+    # shared-KV kernel (kernels/jit/csrc/deepseek_v4/dsv41_prefill_shared_kv.cuh)
+    # instead of the Triton fp4 fallback. Default off until the DSpark accept
+    # parity of the port is demonstrated; 0 keeps Triton for this layout.
+    SGLANG_DSV41_SM86_FASTLLM_MLA_FP4 = EnvBool(True)
+    # SM86 only, with FASTLLM_MLA_FP4=1: use fastllm's own arithmetic (64-slot
+    # natural-exp softmax, BF16 probabilities, BF16 PV) instead of the
+    # Triton-bit-exact variant. Measurement switch; slower accept parity is not
+    # expected from it because the Triton reference PV is a TF32 mma.
+    SGLANG_DSV41_SM86_FASTLLM_MLA_FP4_FAITHFUL = EnvBool(False)
+    # Debug: on the first few prefill calls, also run the Triton sparse-MLA
+    # fallback on the live backend tensors and log max_abs/mean_abs/cos.
+    SGLANG_DSV41_SM86_MLA_CHECK = EnvBool(False)
+    # Debug/diagnostic: log the DeepSeek-V4.1 indexer layout and dispatch once per
+    # process (index-K pool bytes per token, which score kernel the device takes).
+    # No numerics change; used to prove the SM86 FP4 indexer path is live.
+    SGLANG_DSV4_INDEXER_AUDIT = EnvBool(False)
+    # SM86 opt-in: allow --enable-deepseek-v4-fp4-indexer there. The C4 indexer's
+    # FP4 store/Q kernels are plain JIT and its logits get a Triton/torch fallback
+    # that does not need DeepGEMM's fp8_fp4_paged_mqa_logits (SM100+). Default
+    # off keeps the SM86 gate and the FP8 indexer. Inert for DeepSeek-V4.1
+    # checkpoints, whose ratio-1/2 indexer keys are always FP4 (the C4 indexer
+    # only exists for compress_ratio 4/128 layers).
+    SGLANG_DSV4_SM86_FP4_INDEXER = EnvBool(False)
     # unified_kv only: split the pool into an fp8 nope pool plus a parallel
     # bf16 rope pool, 640 B/token instead of 1024. The unified pool takes no
     # dtype, so --kv-cache-dtype has no effect there and this switch is the
@@ -2375,6 +2429,15 @@ class Envs:
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
+    # Legacy DeepSeek-V4.1 Engram host-table switches. Main replaced them with
+    # --engram-config; they stay readable through model_overrides.deepseek_v4,
+    # which forwards them to that flag's config so existing launch commands
+    # keep working. Prefer --engram-config '{"placement": "cpu"}' (plus
+    # 'per_node' replication for the shared layout) and
+    # '{"lookup": "peer_read"}'.
+    SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE = EnvBool(False)
+    SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT = EnvStr("shared")
+    SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS = EnvBool(False)
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
@@ -2489,6 +2552,46 @@ class Envs:
     SGLANG_DEBUG_FUSED_WO_B_AR = EnvBool(False)
     SGLANG_OPT_BF16_FP32_GEMM_ALGO = EnvStr("cublas")
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
+    # DSV4.1 non-expert FP8 native target path on pre-Hopper CUDA (SM86):
+    # keep every selected checkpoint block-FP8 [32,32] linear's weight at load,
+    # quantize the BF16 activation to E4M3 32-wide blocks with power-of-two
+    # (UE8M0) scales for M>8 and M==1, keep raw BF16 for the 2..8-row
+    # verify/draft mode (fastllm's W8A16 contract), and run a native fused
+    # Triton kernel that dequantizes the FP8 weight per K tile in registers
+    # (no BF16 weight copy at load or first use). Default OFF = stock target
+    # (dequant-at-load BF16, best accept/decode). Set to 1 to opt into the
+    # fused FP8-native path: 3.08 GB/GPU saved and KV +16.1%, at pos1
+    # .7899 / accept 2.900 / decode 33.27 vs stock .8238 / 2.976 / 36.06.
+    # See layers/quantization/dsv41_attn_fp8_act.py for module groups and
+    # the legacy attention-only aliases.
+    SGLANG_DSV41_FP8_NATIVE = EnvBool(False)
+    # "all" or comma list of attn, attn_wide, mlp, engram, indexer.
+    SGLANG_DSV41_FP8_NATIVE_MODULES = EnvStr("all")
+    SGLANG_DSV41_FP8_NATIVE_LAYERS = EnvStr("all")
+    # Activation mode of the FP8-native path. "bf16" (default; measured best
+    # on DSpark TP2 thinking: pos1 .6554 / accept 2.4117 vs stock .6208 /
+    # 2.3022) keeps the stock BF16 activation contract and only changes the
+    # weight residency. "fastllm" implements the per-M fastllm/official
+    # contract (E4M3 activation for M>8/M==1, raw BF16 for 2..8) but measured
+    # pos1 .3227 / accept 1.686 on the same harness, so it is not the default.
+    # "quantize": E4M3 for every M.
+    SGLANG_DSV41_FP8_NATIVE_ACT_MODE = EnvStr("bf16")
+    # "fused" (default, no BF16 weight cache) or "cache" (legacy first-use
+    # BF16 expansion, kept as numeric/performance reference).
+    SGLANG_DSV41_FP8_NATIVE_KERNEL = EnvStr("fused")
+    # Legacy attention-only gate (default off): selects the attention modules
+    # only, maps `_SMALL_M` onto the per-M activation mode and uses the legacy
+    # first-use BF16 weight cache so the earlier attention A/B stays
+    # reproducible. Prefer SGLANG_DSV41_FP8_NATIVE for new runs.
+    SGLANG_DSV41_ATTN_FP8_ACT = EnvBool(False)
+    SGLANG_DSV41_ATTN_FP8_ACT_LAYERS = EnvStr("all")
+    SGLANG_DSV41_ATTN_FP8_ACT_MODULES = EnvStr("wq_a,wkv,wqkv_a")
+    SGLANG_DSV41_ATTN_FP8_ACT_WIDE = EnvBool(False)
+    # "quantize" (default): E4M3 activation grid for every M. "bf16": keep
+    # BF16 activations for 2..8-row batches, which is fastllm's W8A16 Marlin
+    # verify/draft contract (V41MarlinBf16Input); prefill and 1-row decode
+    # keep the E4M3 grid in both modes.
+    SGLANG_DSV41_ATTN_FP8_ACT_SMALL_M = EnvStr("quantize")
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
     SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(_nv_mega_default)
@@ -2506,6 +2609,42 @@ class Envs:
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
     SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(_nv_mega_default)
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
+
+    # ===================================================================
+    # KTransformers (kt-kernel CPU expert offload)
+    # ===================================================================
+    # GLM-5-Next layerwise prefill transport: "auto", "native" or "legacy".
+    SGLANG_KT_GLM5_NEXT_FP8_TRANSPORT = EnvStr("auto")
+    # Print per-phase timing for the hybrid CPU/GPU expert path.
+    SGLANG_KT_HYBRID_TIMING = EnvBool(False)
+    # Print the detailed per-phase timing breakdown (implies the above).
+    SGLANG_KT_HYBRID_TIMING_DEEP = EnvBool(False)
+    # Run the CPU expert submit/sync on the caller stream instead of a side stream.
+    SGLANG_KT_HYBRID_NO_CPU_STREAM = EnvBool(False)
+    # Overlap the GPU shared expert with the host routed-expert body by issuing
+    # it between the KT CPU submit and sync (eager decode only; default off).
+    SGLANG_KT_OVERLAP_FFN = EnvBool(False)
+    # Skip the GPU MoE kernel entirely (diagnostics; equivalent to 0 GPU experts).
+    SGLANG_KT_BYPASS_GPU_MOE = EnvBool(False)
+    # Verbose expert-LoRA loading diagnostics.
+    SGLANG_KT_EXPERT_LORA_DEBUG = EnvBool(False)
+    # m=1 (single-token decode) fused row-major GEMV for the dense attention /
+    # shared-expert projections instead of cuBLAS GEMV. Default off; m>1 and
+    # every quantized/FP4/GGUF path are untouched.
+    SGLANG_KT_FUSED_GEMV = EnvBool(False)
+    # S4 tiny-kernel fusion master switch (default off; flag=0 is bitwise
+    # unchanged). Enables the per-item switches below.
+    SGLANG_KT_TINY_FUSE = EnvBool(False)
+    # mHC (deepseek_v4_mhc) tiny-kernel fusion: post+combine+norm in one launch,
+    # combine+norm via hc_combine_norm, and reduce+sinkhorn via
+    # hc_mix_stats_sinkhorn. Requires SGLANG_KT_TINY_FUSE.
+    SGLANG_KT_TINY_FUSE_MHC = EnvBool(True)
+    # KT staging churn: skip the unused expert-id mask/remap and the
+    # zeros_like()+add() merge when there are no GPU experts. Requires
+    # SGLANG_KT_TINY_FUSE.
+    SGLANG_KT_TINY_FUSE_STAGING = EnvBool(True)
+    # "1"/"0" forces the V4-Flash MXFP4 GPU MoE path on/off (diagnostics).
+    SGLANG_V4_USE_TRITON_KERNELS = EnvStr("")
 
     # ===================================================================
     # Inkling
@@ -3139,10 +3278,6 @@ REMOVED_ENVS: Dict[str, str] = {
     "--prefill-delayer-token-usage-low-watermark",
     "SGLANG_ROCM_OPT_DSPARK_FP8_LM_HEAD": "pass --speculative-dspark-lm-head-dtype fp8",
     "SGLANG_USE_CUDA_IPC_TRANSPORT": "pass --mm-feature-transport cuda_ipc (or cpu)",
-    "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": """pass --engram-config '{"placement": "cpu"}'""",
-    "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": """pass --engram-config '{"placement": "cpu"}', """
-    """adding "replication": "per_node" for the shared layout""",
-    "SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS": """pass --engram-config '{"lookup": "peer_read"}'""",
     "SGLANG_DISAGGREGATION_SAMPLING_MASK_MAX_TOKENS": "to enable sampling masks "
     "for disaggregated serving, set SGLANG_ENABLE_DISAGG_SAMPLING_MASK=1 and use "
     "the same positive --sampling-mask-max-tokens value on both prefill and "

@@ -140,6 +140,8 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 try:
     from kt_kernel import KTMoEWrapper
 
+    from sglang.srt.layers.moe.kt_ep_wrapper import register_kt_capture_token_rows
+
     KTRANSFORMERS_AVAILABLE = True
 except ImportError:
     KTRANSFORMERS_AVAILABLE = False
@@ -441,8 +443,20 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             gathered_buffer_required=self.require_gathered_buffer,
         )
         self.max_bs = max(self.capture_bs)
+        # kt's capture buffers are keyed by TOKEN ROWS, not request count, so a
+        # speculative runner (DSpark verify: bs * verify_width rows; draft:
+        # gamma rows) must register its row counts or those buffers land in the
+        # replaceable temp_buffer and every replay of the captured graph moves
+        # them (cuGraphLaunch "Copy is larger than memobj size"). Row 1 and the
+        # request counts stay registered for plain decode.
+        self.kt_capture_rows = sorted(
+            {
+                *self.capture_bs,
+                *(bs * self.captured_req_width for bs in self.capture_bs),
+            }
+        )
         if KTRANSFORMERS_AVAILABLE:
-            KTMoEWrapper.set_capture_batch_sizes(self.capture_bs)
+            register_kt_capture_token_rows(self.kt_capture_rows)
         # a target megakernel's verify variants, unless SGLang captures its own
         if (
             self.attention_graph_variants is None
@@ -479,6 +493,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self.ragged_verify_mode
             else None
         )
+        if KTRANSFORMERS_AVAILABLE and self.capture_num_tokens:
+            # Ragged verify graphs are captured at explicit token buckets.
+            register_kt_capture_token_rows(self.capture_num_tokens)
         self._ragged_graph_size = 0
         # Per-tier capture layouts; their verify_lens / qo_indptr tensors are
         # baked into the captured graphs and refreshed in place each replay.
