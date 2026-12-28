@@ -888,6 +888,150 @@ def _drop_page_cache_once(reason: str) -> None:
     )
 
 
+def _drop_engram_page_cache(layer_id: Optional[int]) -> tuple[int, int, int]:
+    """Evict only the checkpoint bytes backing one layer's Engram table.
+
+    Those pages must be given up to make room for the table itself. Dropping the
+    rest of the checkpoint as well would make the following weight load read
+    unrelated weights from disk again.
+    """
+    try:
+        model_path = get_model().model_path
+    except (ValueError, AttributeError):
+        return 0, 0, 0
+    files = ranges = nbytes = 0
+    for path in sorted(glob.glob(os.path.join(model_path, "*.safetensors"))):
+        try:
+            with open(path, "rb") as f:
+                header_len_bytes = f.read(8)
+                if len(header_len_bytes) < 8:
+                    continue
+                header_len = int.from_bytes(header_len_bytes, "little")
+                if header_len <= 0 or header_len > 100 * 1024 * 1024:
+                    continue
+                header = json.loads(f.read(header_len))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(header, dict):
+            continue
+        spans = []
+        for key, meta in header.items():
+            if key == "__metadata__" or ".engram.embed." not in key:
+                continue
+            if layer_id is not None and f"layers.{layer_id}.engram.embed." not in key:
+                continue
+            try:
+                lo, hi = meta["data_offsets"]
+                lo, hi = int(lo), int(hi)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if hi > lo:
+                spans.append((lo, hi))
+        if not spans:
+            continue
+        spans.sort()
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            size = os.fstat(fd).st_size
+            base = 8 + header_len
+            page = mmap.PAGESIZE
+            merged: list[tuple[int, int]] = []
+            for lo, hi in spans:
+                start = (base + lo) & ~(page - 1)
+                end = min(size, (base + hi + page - 1) & ~(page - 1))
+                if end <= start:
+                    continue
+                if merged and start <= merged[-1][1]:
+                    merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                else:
+                    merged.append((start, end))
+            dropped = 0
+            for start, end in merged:
+                os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_DONTNEED)
+                dropped += end - start
+            if dropped:
+                files += 1
+                ranges += len(merged)
+                nbytes += dropped
+        finally:
+            os.close(fd)
+    return files, ranges, nbytes
+
+
+def _numa_node_free() -> Optional[tuple[int, int]]:
+    """(minimum MemFree across NUMA nodes, node count), or None off Linux."""
+    per_node = []
+    for path in sorted(glob.glob("/sys/devices/system/node/node*/meminfo")):
+        try:
+            with open(path) as f:
+                for line in f:
+                    if "MemFree:" in line:
+                        per_node.append(int(line.split()[3]) * 1024)
+                        break
+        except (OSError, ValueError):
+            continue
+    if not per_node:
+        return None
+    return min(per_node), len(per_node)
+
+
+def _make_room_for_host_table(
+    nbytes: int, layer_id: Optional[int], name: str
+) -> None:
+    """Drop cached Engram pages only when this table cannot fit without them."""
+    node_free = _numa_node_free()
+    required = None
+    if node_free is not None:
+        min_free, nodes = node_free
+        required = (nbytes + nodes - 1) // nodes
+        comfortable = required + required // 2
+        if min_free >= comfortable:
+            logger.info(
+                "Engram host table %s: keeping checkpoint page cache "
+                "(%.0f GiB free on the tightest NUMA node, %.0f GiB needed)",
+                name,
+                min_free / 2**30,
+                required / 2**30,
+            )
+            return
+    files, ranges, dropped = _drop_engram_page_cache(layer_id)
+    dropped_all = False
+    if ranges:
+        logger.info(
+            "Engram host table %s: dropped the page cache of %d Engram table "
+            "range(s) in %d checkpoint file(s) (%.0f GiB); other checkpoint "
+            "weights stay cached",
+            name,
+            ranges,
+            files,
+            dropped / 2**30,
+        )
+    else:
+        logger.warning(
+            "Engram host table %s: could not isolate the Engram table's "
+            "checkpoint pages; dropping all checkpoint file cache",
+            name,
+        )
+        _drop_page_cache_once("before pre-faulting the shared per-node table")
+        dropped_all = True
+    if not dropped_all and required is not None:
+        after = _numa_node_free()
+        if after is not None and after[0] < required:
+            logger.warning(
+                "Engram host table %s: only %.0f GiB free on the tightest NUMA "
+                "node after dropping Engram pages; dropping the remaining "
+                "checkpoint file cache",
+                name,
+                after[0] / 2**30,
+            )
+            _drop_page_cache_once(
+                "because the shared per-node table still needs memory"
+            )
+
+
 @functools.cache
 def _hip_runtime() -> ctypes.CDLL:
     """
@@ -977,6 +1121,81 @@ def _numa_interleave_all() -> None:
             )
 
 
+_MADV_POPULATE_WRITE = 23  # Linux >= 5.14; not in Python's mmap module
+_HOST_PREFAULT_ALIGN_BYTES = 2 << 20
+_HOST_PREFAULT_CHUNK_BYTES = 8 << 30
+
+
+def _host_prefault_range(nbytes: int, rank: int, world_size: int) -> tuple[int, int]:
+    """This rank's disjoint, huge-page-aligned part of a shared host table."""
+    if world_size <= 1:
+        return 0, nbytes
+    units = (nbytes + _HOST_PREFAULT_ALIGN_BYTES - 1) // _HOST_PREFAULT_ALIGN_BYTES
+    per_rank = (units + world_size - 1) // world_size
+    start = min(nbytes, min(units, rank * per_rank) * _HOST_PREFAULT_ALIGN_BYTES)
+    end = min(nbytes, min(units, (rank + 1) * per_rank) * _HOST_PREFAULT_ALIGN_BYTES)
+    return start, end
+
+
+def _touch_host_pages(mm, start: int, end: int) -> None:
+    np.frombuffer(mm, dtype=np.uint8)[start:end:mmap.PAGESIZE] = 0
+
+
+def _prefault_host_range(mm, start: int, end: int, label: str) -> None:
+    """Fault a host-table range in the calling thread, logging its progress.
+
+    The range is populated in chunks so a multi-minute fault (or a kernel that
+    cannot take MADV_POPULATE_WRITE) does not leave startup without output.
+    """
+    total = end - start
+    if total <= 0:
+        return
+    logger.info(
+        "Engram host table %s: pre-faulting bytes [%d, %d) (%.1f GiB)",
+        label,
+        start,
+        end,
+        total / 2**30,
+    )
+    begin = time.perf_counter()
+    done = 0
+    use_madvise = True
+    while done < total:
+        chunk = min(_HOST_PREFAULT_CHUNK_BYTES, total - done)
+        offset = start + done
+        if use_madvise:
+            try:
+                mm.madvise(_MADV_POPULATE_WRITE, offset, chunk)
+            except (OSError, TypeError, ValueError) as e:
+                use_madvise = False
+                logger.warning(
+                    "Engram host table %s: MADV_POPULATE_WRITE unavailable (%s); "
+                    "touching every page instead",
+                    label,
+                    e,
+                )
+                _touch_host_pages(mm, offset, offset + chunk)
+        else:
+            _touch_host_pages(mm, offset, offset + chunk)
+        done += chunk
+        elapsed = time.perf_counter() - begin
+        rate = done / 2**30 / elapsed if elapsed > 0 else 0.0
+        logger.info(
+            "Engram host table %s: pre-faulted %.1f/%.1f GiB in %.1f s (%.2f GiB/s)",
+            label,
+            done / 2**30,
+            total / 2**30,
+            elapsed,
+            rate,
+        )
+    logger.info(
+        "Engram host table %s: pre-fault complete, %.1f GiB in %.1f s",
+        label,
+        total / 2**30,
+        time.perf_counter() - begin,
+    )
+
+
 class _HostTable:
     """Host-memory backing for one engram table: one shard per rank, or with
     replication per_node one whole table shared by the TP group.
@@ -985,12 +1204,27 @@ class _HostTable:
     pin are never released because the table is read by every forward.
     """
 
-    def __init__(self, replication: str, nbytes: int, name: str, group):
+    def __init__(
+        self,
+        replication: str,
+        nbytes: int,
+        name: str,
+        group,
+        layer_id: Optional[int] = None,
+    ):
         self.replication = replication
         _numa_interleave_all()
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
+        logger.info(
+            "Engram host table %s: %.1f GiB, replication=%s, rank=%s/%s",
+            name,
+            nbytes / 2**30,
+            replication,
+            group.rank_in_group,
+            group.world_size,
+        )
         per_node = replication == EngramReplication.PER_NODE
         if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
@@ -1019,16 +1253,52 @@ class _HostTable:
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
+            if group.rank_in_group == 0:
+                _make_room_for_host_table(nbytes, layer_id, name)
             group.barrier()
-            # Fault the table in this thread (whose policy is now interleave)
-            # so the kernel spreads it over all nodes instead of one 192 GB node.
-            try:
-                self.mm.madvise(23)  # MADV_POPULATE_WRITE
-            except (OSError, ValueError):
-                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            # Fault disjoint slices in the ranks' threads (whose policy is now
+            # interleave) so all pages are allocated once and spread over the
+            # NUMA nodes. Wait for every slice before any rank pins the table.
+            start, end = _host_prefault_range(
+                nbytes, group.rank_in_group, group.world_size
+            )
+            _prefault_host_range(self.mm, start, end, name)
+            if start < end:
+                logger.info(
+                    "Engram host table %s: waiting for global pre-fault barrier",
+                    name,
+                )
+            else:
+                logger.info(
+                    "Engram host table %s: no pre-fault slice for this rank; "
+                    "waiting for global pre-fault barrier",
+                    name,
+                )
+            group.barrier()
+            mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
+            pct = 100.0 * huge_kb / mapped_kb if mapped_kb else 0.0
+            logger.info(
+                "Engram host table %s: after pre-fault, %.0f MiB resident, "
+                "%.0f MiB in huge pages (%.0f%%)",
+                name,
+                mapped_kb / 2**10,
+                huge_kb / 2**10,
+                pct,
+            )
+        logger.info(
+            "Engram host table %s: cudaHostRegister %.1f GiB begin",
+            name,
+            nbytes / 2**30,
+        )
+        register_begin = time.perf_counter()
         err = torch.cuda.cudart().cudaHostRegister(self.bytes.data_ptr(), nbytes, 0)
         if int(err) != 0:
             raise RuntimeError(f"cudaHostRegister({nbytes} bytes) failed: {err}")
+        logger.info(
+            "Engram host table %s: cudaHostRegister complete in %.1f s",
+            name,
+            time.perf_counter() - register_begin,
+        )
         self.device_ptr = _registered_device_ptr(self.bytes.data_ptr())
 
     def _open_shared_fd(self, nbytes: int, name: str) -> int:
@@ -1695,6 +1965,7 @@ class EngramEmbedding(nn.Module):
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
+            layer_id=layer_id,
         )
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)

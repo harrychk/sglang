@@ -258,6 +258,16 @@ class GatedResidual(nn.Module):
                 and config.hc_per_branch_norm
                 and config.params_dtype == torch.bfloat16
             )
+            self._sm8x_mix_ok = (
+                not _is_npu
+                and torch.cuda.is_available()
+                and torch.cuda.get_device_capability()[0] == 8
+                and self.hc_count == 4
+                and self.hidden_size == 2048
+                and lowrank == 256
+                and config.hc_per_branch_norm
+                and config.params_dtype == torch.bfloat16
+            )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
@@ -656,6 +666,48 @@ class GatedResidual(nn.Module):
                 ):
                     mixed_input = hc_mix_sm120(prepared_norm, down, up)
                     return mixed_input, (hyper_input, prepared_norm, None)
+
+        if (
+            envs.SGLANG_SM8X_HC_MIX_CUDA.get()
+            and self._sm8x_mix_ok
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 16
+            and not is_batch_invariant_mode_enabled()
+        ):
+            from sglang.kernels.ops.gemm.hc_mix_sm8x import (
+                can_use_hc_mix_sm8x,
+                hc_mix_sm8x,
+                hc_norm_mix_sm8x,
+            )
+
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            if prepared_norm is None:
+                if can_use_hc_mix_sm8x(
+                    hyper_input,
+                    down,
+                    up,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.hc_norm.weight,
+                ):
+                    mixed_input, hyper_input_normed = hc_norm_mix_sm8x(
+                        hyper_input,
+                        self.hc_norm.weight,
+                        down,
+                        up,
+                        self.hc_norm.variance_epsilon,
+                    )
+                    return mixed_input, (hyper_input, hyper_input_normed, None)
+            elif can_use_hc_mix_sm8x(
+                prepared_norm,
+                down,
+                up,
+                self.hc_count,
+                self.hidden_size,
+            ):
+                mixed_input = hc_mix_sm8x(prepared_norm, down, up)
+                return mixed_input, (hyper_input, prepared_norm, None)
 
         if prepared_norm is not None:
             assert self.config.hc_per_branch_norm

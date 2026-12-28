@@ -10,6 +10,10 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.communication import sp_collective
+from sglang.kernels.ops.gemm.sm8x_bf16_gemv import (
+    sm8x_bf16_gemv,
+    sm8x_bf16_gemv_applies,
+)
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.lilicorr import lilicorr_topk_lse
 from sglang.srt.environ import envs
@@ -41,6 +45,12 @@ def _project_candidate_logits(
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
+        # The draft vote reads the target head through candidate_topk rather
+        # than LogitsProcessor/Linear, so it needs the SM8x path here too.
+        if int(weight.shape[0]) == int(num_org) and sm8x_bf16_gemv_applies(
+            h, weight
+        ):
+            return sm8x_bf16_gemv(h, weight)
         if _is_gfx1250 and h.dim() == 2:
             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
             # (BF16 out) is bandwidth-bound.

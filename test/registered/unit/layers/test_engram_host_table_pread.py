@@ -88,7 +88,7 @@ def _tables(seed=0):
 class _UnpinnedHostTable:
     """``_HostTable`` without the memfd and the cudaHostRegister pin."""
 
-    def __init__(self, replication, nbytes, name, group):
+    def __init__(self, replication, nbytes, name, group, layer_id=None):
         self.replication = replication
         self.dirty = False
         self.bytes = torch.zeros(nbytes, dtype=torch.uint8)

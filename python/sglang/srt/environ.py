@@ -1577,6 +1577,21 @@ class Envs:
     # those GPUs (2x dense-weight memory: ~12.8 GB for V4.1 on a 48 GB card).
     # "on"/"1" force it, "off"/"0" keep the fp8/Marlin path.
     SGLANG_MXFP8_DENSE_BF16_DEQUANT = EnvStr("auto")
+    # Pre-SM89 Qwen4 block-FP8 MoE: use the dedicated small-batch CUDA GEMV
+    # (gate/up + SwiGLU, down + top-k reduce) for the TP2 [128,128] layout.
+    # Set to 0 to keep the Triton fused-MoE path.
+    SGLANG_SM8X_FP8_MOE_CUDA = EnvBool(True)
+    # Pre-SM89 Qwen4 hyper-connection mix: use the deterministic CUDA norm+mix
+    # kernels for 4x2048 streams with rank 256. Set to 0 to keep the Triton path.
+    SGLANG_SM8X_HC_MIX_CUDA = EnvBool(True)
+    # Pre-SM89 Qwen4 QSA compressed-KV fake quant: fuse the per-16 E4M3 scale +
+    # E2M1 round-trip chain into one CUDA kernel. Set to 0 to keep the existing
+    # PyTorch fallback chain (SM8x) / Triton fused path (SM89+).
+    SGLANG_SM8X_KV_FAKE_QUANT_CUDA = EnvBool(True)
+    # Pre-SM89 Qwen4 small-M dense BF16 projections + LM head: use the
+    # specialized GEMV that reuses each streamed weight across the decode
+    # batch. Set to 0 to keep the cuBLAS/F.linear path.
+    SGLANG_SM8X_BF16_GEMV = EnvBool(True)
     SGLANG_MOE_NVFP4_DISPATCH = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN = EnvBool(False)
     SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE = EnvBool(False)

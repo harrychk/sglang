@@ -38,6 +38,10 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+from sglang.kernels.ops.gemm.sm8x_bf16_gemv import (
+    sm8x_bf16_gemv,
+    sm8x_bf16_gemv_applies,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
@@ -1982,7 +1986,9 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
+                if sm8x_bf16_gemv_applies(lhs, lm_head.weight, out=out):
+                    logits = sm8x_bf16_gemv(lhs, lm_head.weight, out=out)
+                elif out is not None and out.dtype == lm_head.weight.dtype:
                     logits = torch.matmul(lhs, lm_head.weight.T, out=out)
                 else:
                     logits = torch.matmul(lhs, lm_head.weight.T)

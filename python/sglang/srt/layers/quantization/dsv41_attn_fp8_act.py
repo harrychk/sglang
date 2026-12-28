@@ -415,9 +415,9 @@ def _act_quant_block32_kernel(
 def _e4m3_bytes_to_bf16(x):
     """Decode E4M3FN bytes to bf16 exactly (SM86 has no fp8e4nv dtype).
 
-    Mirrors ``sglang.kernels.ops.gemm.fp8_kernel._e4m3_bytes_to_bf16``: finite
-    E4M3FN is ``(1 + m/8) * 2**(e-7)`` with subnormals ``m * 2**-9``; both map
-    exactly onto bf16's 8-bit significand.
+    Mirrors ``sglang.kernels.ops.quantization.fp8_bytes.e4m3_bytes_to_bf16``:
+    finite E4M3FN is ``(1 + m/8) * 2**(e-7)`` with subnormals ``m * 2**-9``;
+    both map exactly onto bf16's 8-bit significand.
     """
     byte = x.to(tl.uint32)
     sign = (byte & 0x80) << 8

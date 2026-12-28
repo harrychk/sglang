@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from sglang.kernels.ops.quantization.mxfp8_input import Mxfp8SwizzledInput
 
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
+_SM8X = frozenset({CapabilityRequirement.cuda(min_sm=(8, 0), max_sm=(8, 9))})
 _KDA_PACKAGE = "sglang.kernels.kda_kernels"
 
 register_op(
@@ -694,4 +695,9 @@ del _dtype
 
 for _fn in ("hc_norm_mix_sm120", "hc_mix_sm120"):
     register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM120, module="hc_mix_sm120")
+for _fn in ("hc_norm_mix_sm8x", "hc_mix_sm8x"):
+    register_op(f"gemm.{_fn}", KernelBackend.JIT, _SM8X, module="hc_mix_sm8x")
+register_op(
+    "gemm.sm8x_bf16_gemv", KernelBackend.JIT, _SM8X, module="sm8x_bf16_gemv"
+)
 del _fn

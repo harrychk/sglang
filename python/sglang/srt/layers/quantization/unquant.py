@@ -15,6 +15,10 @@ from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.gemm.sm120_pdl_gemv import sm120_pdl_gemv, use_sm120_pdl_gemv
+from sglang.kernels.ops.gemm.sm8x_bf16_gemv import (
+    sm8x_bf16_gemv,
+    sm8x_bf16_gemv_applies,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
@@ -777,7 +781,9 @@ def _bf16_gemm_dispatch_impl(
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
-    if _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
+    if sm8x_bf16_gemv_applies(x, weight, bias):
+        output = sm8x_bf16_gemv(x, weight)
+    elif _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
         output = sm120_pdl_gemv(x, weight)
     elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
@@ -1263,6 +1269,8 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             return sm120_pdl_gemv(x, layer.weight)
         if _sm12x_bf16_gemv_eligible(x, layer.weight, bias):
             return _sm12x_bf16_gemv(x, layer.weight, bias)
+        if sm8x_bf16_gemv_applies(x, layer.weight, bias):
+            return sm8x_bf16_gemv(x, layer.weight)
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
             # syncs each tuning call across TP ranks.

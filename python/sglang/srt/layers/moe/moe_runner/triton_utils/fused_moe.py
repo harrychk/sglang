@@ -24,10 +24,12 @@ from sglang.kernels.ops.moe.fused_moe_triton_kernels import (
     moe_sum_reduce_triton,
     support_tensor_descriptor,
 )
+from sglang.kernels.ops.quantization.fp8_bytes import fp8_loads_from_bytes
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.utils import (
@@ -645,6 +647,27 @@ def _fused_moe_kernel_sequence(
     E, N, _ = w1.shape
     topk = topk_ids.shape[1]
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
+    use_fp8_bytes = (
+        use_fp8_w8a8
+        and block_shape is not None
+        and w1.dtype == torch.float8_e4m3fn
+        and fp8_loads_from_bytes()
+    )
+    if use_fp8_bytes:
+        logger.info_once(
+            "pre-SM89 block-FP8 MoE: decoding E4M3 weights to BF16 per K tile"
+        )
+    if use_fp8_bytes and a1_q is not None:
+        # Pre-SM89 block-FP8 experts run W8A16: activations stay BF16, so a
+        # pre-quantized FP8 activation (SGLANG_OPT_MOE_QUANT_ONCE) cannot be
+        # consumed. Fall back to the BF16 activation instead of quantizing on
+        # a GPU where Triton has no fp8e4nv type.
+        logger.warning_once(
+            "pre-SM89 block-FP8 MoE uses BF16 activations; ignoring the "
+            "pre-quantized SGLANG_OPT_MOE_QUANT_ONCE input"
+        )
+        a1_q = None
+        a1_scale = None
 
     # LoRA hooks consume and update route-major intermediate buffers. The TMA
     # down path keeps those buffers in expert-sorted, block-padded order, which
@@ -701,6 +724,98 @@ def _fused_moe_kernel_sequence(
         and (not use_int4_w4a16)
         and (not (hooks and hooks.after_down is not None))
     )
+
+    if (
+        envs.SGLANG_SM8X_FP8_MOE_CUDA.get()
+        and use_fp8_bytes
+        and not use_fused_moe_sum_all_reduce
+        and not no_combine
+        and not inplace
+        and not defer_sum
+        and hooks is None
+        and not fuse_swiglu_interleaved
+        and activation == "silu"
+        and is_gated
+        and not apply_router_weight_on_input
+        and not per_channel_quant
+        and not use_int8_w8a8
+        and not use_int8_w8a16
+        and not use_int4_w4a16
+        and not is_batch_invariant_mode_enabled()
+        and b1 is None
+        and b2 is None
+        and w1_zp is None
+        and w2_zp is None
+        and a1_scale is None
+        and a2_scale is None
+        and a1_q is None
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and swiglu_limit is None
+        and not filter_expert
+        and 0 < num_tokens <= 16
+        and topk == 8
+        and hidden_states.ndim == 2
+        and hidden_states.shape[1] == 2048
+        and hidden_states.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and w1.ndim == 3
+        and w2.ndim == 3
+        and w1.dtype == torch.float8_e4m3fn
+        and w2.dtype == torch.float8_e4m3fn
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w1.shape[1] == 512
+        and w1.shape[2] == 2048
+        and w2.shape[1] == 2048
+        and w2.shape[2] == 256
+        and w1.shape[0] == w2.shape[0]
+        and block_shape is not None
+        and list(block_shape) == [128, 128]
+        and (w2_block_shape is None or list(w2_block_shape) == [128, 128])
+        and w1_scale is not None
+        and w2_scale is not None
+        and w1_scale.ndim == 3
+        and w2_scale.ndim == 3
+        and w1_scale.dtype == torch.float32
+        and w2_scale.dtype == torch.float32
+        and w1_scale.is_contiguous()
+        and w2_scale.is_contiguous()
+        and list(w1_scale.shape) == [w1.shape[0], 4, 16]
+        and list(w2_scale.shape) == [w1.shape[0], 16, 2]
+        and topk_ids.ndim == 2
+        and topk_weights.ndim == 2
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and topk_ids.is_contiguous()
+        and topk_weights.is_contiguous()
+        and list(topk_ids.shape) == [num_tokens, 8]
+        and list(topk_weights.shape) == [num_tokens, 8]
+        and out_hidden_states is not None
+        and out_hidden_states.dtype == torch.bfloat16
+        and out_hidden_states.is_contiguous()
+        and list(out_hidden_states.shape) == [num_tokens, 2048]
+    ):
+        from sglang.kernels.ops.moe.qwen4_fp8_moe import run_qwen4_fp8_moe
+
+        act_buf = torch.empty(
+            (num_tokens * topk, 256),
+            device=hidden_states.device,
+            dtype=hidden_states.dtype,
+        )
+        run_qwen4_fp8_moe(
+            hidden_states,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            topk_ids,
+            topk_weights,
+            act_buf,
+            out_hidden_states,
+            1.0 if routed_scaling_factor is None else float(routed_scaling_factor),
+        )
+        return out_hidden_states
 
     if fuse_swiglu_interleaved:
         _validate_fused_swiglu_interleaved(
@@ -798,6 +913,7 @@ def _fused_moe_kernel_sequence(
         and not is_batch_invariant_mode_enabled()
         and hidden_states.dtype == torch.bfloat16
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and w2.dtype == torch.float8_e4m3fn
         and down_block_shape is not None
         and tuple(down_block_shape) == (128, 128)
@@ -814,6 +930,7 @@ def _fused_moe_kernel_sequence(
         and _is_cuda
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and down_block_shape is not None
         and len(down_block_shape) == 2
         and down_block_shape[1] == 128
@@ -1053,6 +1170,7 @@ def _fused_moe_kernel_sequence(
         _is_cuda
         and down_moe_use_tma
         and use_fp8_w8a8
+        and not use_fp8_bytes
         and down_block_shape is not None
         and a2_scale is None
         and intermediate_cache2.shape[-1] != down_block_shape[1]
